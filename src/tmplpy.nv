@@ -1,7 +1,5 @@
 // tmplpy.nv — Python's `str.format` mini-language.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // WHAT THIS DIALECT ADDS OVER printf, and why it is a module rather
 // than a flag: the FIELD. printf has one positional stream and no
 // names; `str.format` has `{0}`, `{name}`, `{name.attr}`,
@@ -36,6 +34,7 @@
 // whose width comes from another field, and `{:{{w}}}` is not a thing.
 // `TmplNestingTooDeep` carries the limit.
 
+use std.bytes
 use tmplerr
 use tmplspec
 use tmplval
@@ -79,6 +78,332 @@ pub struct TmplPyFormat
     // Every name the string mentions, in order of first mention.
     names: [Str]
 
+// ── the private half ─────────────────────────────────────────────────
+
+@tier(app)
+fn is_letter_byte(c: Int) -> Bool
+    c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_'
+
+@tier(app)
+fn is_name_byte(c: Int) -> Bool
+    is_letter_byte(c) or c >= '0' and c <= '9'
+
+@tier(app)
+fn all_digits(s: Str) -> Bool
+    if str.len(s) == 0
+        // cov: skip — both callers slice at least one byte, so this is never asked about an empty name.
+        return false
+    var i = 0
+    while i < str.len(s)
+        let c = str.byte_at_or(s, i, 0)
+        if c < '0' or c > '9'
+            return false
+        i = i + 1
+    true
+
+@tier(app)
+fn digits_value(s: Str) -> Int
+    var v = 0
+    var i = 0
+    while i < str.len(s)
+        v = v * 10 + (str.byte_at_or(s, i, 0) - '0')
+        i = i + 1
+    v
+
+// The first name of a path, as the step it is: all digits is an index
+// and anything else is an attribute, which on this value tree is the
+// same lookup a string key is.
+@tier(app)
+fn source_step(name: Str) -> tmplval.TmplStep
+    if all_digits(name)
+        return tmplval.TmplStepIndex(digits_value(name))
+    tmplval.TmplStepAttr(name)
+
+// A subscript, under Python's rule: digits are an index, everything
+// else is a string key, and nothing is ever quoted.
+@tier(app)
+fn subscript_step(text: Str) -> tmplval.TmplStep
+    if all_digits(text)
+        return tmplval.TmplStepIndex(digits_value(text))
+    tmplval.TmplStepKey(text)
+
+// Where the field whose `{` is at `at` closes.
+//
+// The scan counts braces, because the spec may hold one nested field:
+// the `}` at depth zero is the field's own. A third `{` is a second
+// level of nesting, and that is refused here rather than left for the
+// spec parser to trip over.
+@tier(app)
+fn field_end(source: Str, at: Int) -> Result<Int, tmplerr.TmplError>
+    var depth = 1
+    var i = at + 1
+    let n = str.len(source)
+    while i < n
+        let c = str.byte_at_or(source, i, 0)
+        if c == '{'
+            depth = depth + 1
+            if depth > 2
+                return Err(TmplNestingTooDeep(i, 1))
+        elif c == '}'
+            depth = depth - 1
+            if depth == 0
+                return Ok(i)
+        i = i + 1
+    Err(TmplUnbalancedBrace(at))
+
+// The conversion a `!` byte names.
+@tier(app)
+fn conversion_of(c: Int) -> TmplConv
+    if c == 's'
+        return TmplConvStr
+    if c == 'r'
+        return TmplConvRepr
+    if c == 'a'
+        return TmplConvAscii
+    // cov: skip — the only caller checks `is_conversion_byte` first, so no other byte arrives.
+    TmplConvNone
+
+@tier(app)
+fn conversion_byte(c: TmplConv) -> Int
+    if c == TmplConvStr
+        return 115
+    if c == TmplConvRepr
+        return 114
+    if c == TmplConvAscii
+        return 97
+    0
+
+// Whether a conversion byte is one of the three Python has.
+@tier(app)
+fn is_conversion_byte(c: Int) -> Bool
+    c == 's' or c == 'r' or c == 'a'
+
+// `digits` hexadecimal digits of a codepoint, lower case, with no
+// prefix.
+@tier(app)
+fn hex_text(cp: Int, digits: Int) -> Str
+    let sb = str.builder_new()
+    var div = 1
+    var k = 1
+    while k < digits
+        div = div * 16
+        k = k + 1
+    var rest = cp
+    while div > 0
+        let d = rest / div
+        rest = rest - d * div
+        if d < 10
+            str.builder_append_char(sb, 48 + d)
+        else
+            str.builder_append_char(sb, 87 + d)
+        div = div / 16
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// The codepoint a UTF-8 sequence starting at `i` encodes.
+//
+// The byte offsets are the reason this is hand-written: `!a` exists
+// for a log that has to survive a terminal with no UTF-8, and a
+// decoder that pulled in a whole text library to answer one question
+// would be the tail wagging the dog.
+@tier(app)
+fn decode_utf8(s: Str, i: Int) -> Int
+    let b0 = str.byte_at_or(s, i, 0)
+    if b0 < 224
+        return b0 % 32 * 64 + str.byte_at_or(s, i + 1, 0) % 64
+    if b0 < 240
+        return b0 % 16 * 4096 + str.byte_at_or(s, i + 1, 0) % 64 * 64
+            + str.byte_at_or(s, i + 2, 0) % 64
+    b0 % 8 * 262144 + str.byte_at_or(s, i + 1, 0) % 64 * 4096
+        + str.byte_at_or(s, i + 2, 0) % 64 * 64 + str.byte_at_or(s, i + 3, 0) % 64
+
+// How many bytes a codepoint takes in UTF-8.
+@tier(app)
+fn utf8_width(cp: Int) -> Int
+    if cp < 128
+        // cov: skip — `utf8_width` is called only for a codepoint decoded from a byte above ASCII.
+        return 1
+    if cp < 2048
+        return 2
+    if cp < 65536
+        return 3
+    4
+
+// `s` with every byte above ASCII written as a `\u` or `\U` escape.
+@tier(app)
+fn ascii_escape(s: Str) -> Str
+    let sb = str.builder_new()
+    var i = 0
+    let n = str.len(s)
+    while i < n
+        let b = str.byte_at_or(s, i, 0)
+        if b < 128
+            str.builder_append_char(sb, b)
+            i = i + 1
+        else
+            let cp = decode_utf8(s, i)
+            if cp < 65536
+                str.builder_append(sb, "\\u")
+                str.builder_append(sb, hex_text(cp, 4))
+            else
+                str.builder_append(sb, "\\U")
+                str.builder_append(sb, hex_text(cp, 8))
+            i = i + utf8_width(cp)
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// `names` with one more, where it is not already there.
+//
+// A copy rather than a write into the caller's list: this is called
+// once per mention and the caller's list is the intermediate, not the
+// result.
+@tier(app)
+fn add_name(names: [Str], name: Str) -> [Str]
+    if str.len(name) == 0
+        return names[:]
+    var i = 0
+    while i < list.len(names)
+        if names[i] == name
+            return names[:]
+        i = i + 1
+    var out = list.clone(names)
+    out = list.push(out, name)
+    out
+
+@tier(app)
+fn source_name_of(source: tmplval.TmplSource) -> Str
+    match source
+        tmplval.TmplSourceName(name) => name
+        _                            => ""
+
+@tier(app)
+fn count_name(c: tmplspec.TmplCount) -> Str
+    match c
+        tmplspec.TmplCountFromName(name) => name
+        _                                => ""
+
+// Every name a field mentions: its source, and any its spec takes a
+// count from.
+@tier(app)
+fn field_names(field: TmplField) -> [Str]
+    var out: [Str] = []
+    out = add_name(out, source_name_of(field.source))
+    out = add_name(out, count_name(field.spec.width))
+    add_name(out, count_name(field.spec.precision))
+
+@tier(app)
+fn is_automatic(source: tmplval.TmplSource) -> Bool
+    match source
+        tmplval.TmplSourceNext => true
+        _                      => false
+
+@tier(app)
+fn is_explicit(source: tmplval.TmplSource) -> Bool
+    match source
+        tmplval.TmplSourceIndex(_) => true
+        _                          => false
+
+// The path of a field, as the steps after its source.
+@tier(app)
+fn field_path(steps: [tmplval.TmplStep]) -> [tmplval.TmplStep]
+    if list.len(steps) == 0
+        // cov: skip — `field_path` is called only with the list `parse_path` just built, which is never empty.
+        return []
+    list.drop(steps, 1)
+
+// The source of a field, from the first step of its path.
+@tier(app)
+fn field_source(steps: [tmplval.TmplStep]) -> tmplval.TmplSource
+    if list.len(steps) == 0
+        // cov: skip — `field_source` is called only with the list `parse_path` just built, which is never empty.
+        return tmplval.TmplSourceNext
+    match steps[0]
+        tmplval.TmplStepAttr(name) => tmplval.TmplSourceName(name)
+        tmplval.TmplStepIndex(i)   => tmplval.TmplSourceIndex(i)
+        // cov: skip — `parse_path` builds its first step with `source_step`, which never answers a key.
+        tmplval.TmplStepKey(key)   => tmplval.TmplSourceName(key)
+
+// The value a field starts from, before its path is walked.
+@tier(app)
+fn source_value(field: TmplField, args: [tmplval.TmplValue], context: tmplval.TmplValue,
+                next: Int) -> Result<tmplval.TmplValue, tmplerr.TmplError>
+    match field.source
+        tmplval.TmplSourceNext         =>
+            if next >= list.len(args)
+                return Err(TmplMissingArgument(field.at, next))
+            Ok(args[next])
+        tmplval.TmplSourceIndex(index) =>
+            if index < 0 or index >= list.len(args)
+                return Err(TmplMissingArgument(field.at, index))
+            Ok(args[index])
+        tmplval.TmplSourceName(name)   =>
+            match tmplval.get(context, name)
+                Some(v) => Ok(v)
+                None    => Err(TmplMissingKey(field.at, name))
+
+// The number a dynamic count takes, out of the arguments or the
+// context. Zero for a count that is not dynamic, which is a value no
+// caller reads because `resolve` ignores it there.
+@tier(app)
+fn count_of(c: tmplspec.TmplCount, args: [tmplval.TmplValue], context: tmplval.TmplValue, next: Int,
+            at: Int) -> Result<Int, tmplerr.TmplError>
+    match c
+        tmplspec.TmplCountFromNext       =>
+            if next >= list.len(args)
+                return Err(TmplMissingArgument(at, next))
+            tmplval.as_int(args[next], at)
+        tmplspec.TmplCountFromArg(index) =>
+            if index < 0 or index >= list.len(args)
+                return Err(TmplMissingArgument(at, index))
+            tmplval.as_int(args[index], at)
+        tmplspec.TmplCountFromName(name) =>
+            match tmplval.get(context, name)
+                Some(v) => tmplval.as_int(v, at)
+                None    => Err(TmplMissingKey(at, name))
+        _                                => Ok(0)
+
+// How many positional arguments a count consumes.
+@tier(app)
+fn count_consumes(c: tmplspec.TmplCount) -> Int
+    match c
+        tmplspec.TmplCountFromNext => 1
+        _                          => 0
+
+@tier(app)
+fn source_head(source: tmplval.TmplSource) -> Str
+    match source
+        tmplval.TmplSourceNext       => ""
+        tmplval.TmplSourceIndex(i)   => str.from_int(i)
+        tmplval.TmplSourceName(name) => name
+
+// One step of a path, written the way the dialect writes it.
+@tier(app)
+fn step_head(step: tmplval.TmplStep) -> Str
+    match step
+        tmplval.TmplStepAttr(name)   => "." + name
+        tmplval.TmplStepKey(key)     => "[" + key + "]"
+        tmplval.TmplStepIndex(index) => "[" + str.from_int(index) + "]"
+
+// A source and a path written back out, without the braces and
+// without the spec.
+@tier(app)
+fn field_head(field: TmplField) -> Str
+    let sb = str.builder_new()
+    let _ = str.builder_append(sb, source_head(field.source))
+    for k in 0..list.len(field.path)
+        let _ = str.builder_append(sb, step_head(field.path[k]))
+    let byte = conversion_byte(field.conversion)
+    if byte != 0
+        let _ = str.builder_append(sb, "!")
+        let _ = str.builder_append_char(sb, byte)
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// ── parsing ──────────────────────────────────────────────────────────
+
 // Parse a `str.format` string.
 //
 // ```novo
@@ -89,70 +414,284 @@ pub struct TmplPyFormat
 //         Ok(f)  => println(str.from_int(tmplpy.field_count(f)))
 //         Err(_) => println("not a format string")
 // ```
-pub fn parse(source: Str) -> Result<TmplPyFormat, tmplerr.TmplError> []
-    todo("template-nv.tmplpy.parse")
-
-// Render against positional arguments and a named context.
-//
-// Both, because `"{0} {name}"` is legal and common. A caller with only
-// one kind passes an empty list or `TmplNone` for the other.
-pub fn render(f: TmplPyFormat, args: [tmplval.TmplValue],
-              context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError> []
-    todo("template-nv.tmplpy.render")
-
-// Render into a buffer the caller owns, answering the written prefix.
-pub fn render_into(out: [u8], f: TmplPyFormat, args: [tmplval.TmplValue],
-                   context: tmplval.TmplValue) -> [u8] []
-    todo("template-nv.tmplpy.render_into")
-
-// How many bytes a render will produce.
-pub fn render_len(f: TmplPyFormat, args: [tmplval.TmplValue], context: tmplval.TmplValue) -> Int []
-    todo("template-nv.tmplpy.render_len")
-
-// Parse and render in one call.
-pub fn format(source: Str, args: [tmplval.TmplValue],
-              context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError> []
-    todo("template-nv.tmplpy.format")
+pub @tier(app)
+fn parse(source: Str) -> Result<TmplPyFormat, tmplerr.TmplError> []
+    var pieces: [TmplPyPiece] = []
+    var names: [Str] = []
+    var positional_arity = 0
+    var auto = 0
+    var auto_at = 0
+    var explicit = 0
+    var i = 0
+    let n = str.len(source)
+    var text_start = 0
+    while i < n
+        let c = str.byte_at_or(source, i, 0)
+        match c
+            123 if i + 1 < n and str.byte_at_or(source, i + 1, 0) == '{' =>
+                if i > text_start
+                    pieces = list.push(pieces, TmplPyText(text_start, i - text_start))
+                pieces = list.push(pieces, TmplPyText(i, 1))
+                i = i + 2
+                text_start = i
+            125 if i + 1 < n and str.byte_at_or(source, i + 1, 0) == '}' =>
+                if i > text_start
+                    pieces = list.push(pieces, TmplPyText(text_start, i - text_start))
+                pieces = list.push(pieces, TmplPyText(i, 1))
+                i = i + 2
+                text_start = i
+            123                                                          =>
+                if i > text_start
+                    pieces = list.push(pieces, TmplPyText(text_start, i - text_start))
+                let end = field_end(source, i)!
+                let field = parse_field(str.slice(source, i + 1, end), i)!
+                pieces = list.push(pieces, TmplPyField(field))
+                if is_automatic(field.source)
+                    if auto == 0
+                        auto_at = field.at
+                    auto = auto + 1
+                    positional_arity = positional_arity + 1
+                if is_explicit(field.source)
+                    explicit = explicit + 1
+                let mentioned = field_names(field)
+                for k in 0..list.len(mentioned)
+                    names = add_name(names, mentioned[k])
+                i = end + 1
+                text_start = i
+            125                                                          =>
+                return Err(TmplUnbalancedBrace(i))
+            _                                                            =>
+                i = i + 1
+    if text_start < n
+        pieces = list.push(pieces, TmplPyText(text_start, n - text_start))
+    // The mixture Python refuses. The automatic field is the one named
+    // in the refusal, because it is the field whose meaning depends on
+    // how many automatic fields came before it.
+    if auto > 0 and explicit > 0
+        return Err(TmplBadFieldPath(auto_at))
+    Ok(TmplPyFormat { source: source, pieces: pieces,
+                      positional_arity: positional_arity, names: names })
 
 // Parse one replacement field's interior — what is between the braces.
 //
 // Public because the nested form `{:{w}}` needs it and because a tool
 // that validates a single field, rather than a whole string, is a real
 // thing a form does.
-pub fn parse_field(text: Str, at: Int) -> Result<TmplField, tmplerr.TmplError> []
-    todo("template-nv.tmplpy.parse_field")
+pub @tier(app)
+fn parse_field(text: Str, at: Int) -> Result<TmplField, tmplerr.TmplError> []
+    let n = str.len(text)
+    var i = 0
+    var cut: ?Int = None
+    var bang: ?Int = None
+    var depth = 0
+    while i < n and cut == None
+        let c = str.byte_at_or(text, i, 0)
+        match c
+            123                                           =>
+                depth = depth + 1
+            125                                           =>
+                depth = depth - 1
+            _ if depth == 0 and c == ':'                  =>
+                cut = Some(i)
+            _ if depth == 0 and c == '!' and bang == None =>
+                bang = Some(i)
+            _                                             => ()
+        i = i + 1
+    var name_end = cut ?? n
+    if let Some(at_bang) = bang
+        if at_bang < name_end
+            name_end = at_bang
+    var conversion = TmplConvNone
+    if let Some(at_bang) = bang
+        let letter = at_bang + 1
+        let expected = (cut ?? n) - 1
+        if letter != expected or not is_conversion_byte(str.byte_at_or(text, letter, 0))
+            return Err(TmplBadFieldPath(at))
+        conversion = conversion_of(str.byte_at_or(text, letter, 0))
+    var source = tmplval.TmplSourceNext
+    var walk: [tmplval.TmplStep] = []
+    if name_end > 0
+        let steps = parse_path(str.slice(text, 0, name_end), at + 1)!
+        source = field_source(steps)
+        walk = field_path(steps)
+    var spec = tmplspec.default_spec()
+    if let Some(at_cut) = cut
+        spec = tmplspec.parse_spec(str.slice(text, at_cut + 1, n), TmplDialectPython, at + at_cut + 1)!
+    Ok(TmplField { source: source, path: walk, conversion: conversion,
+                   spec: spec, at: at })
 
 // Parse a field path — the `user.name[2]` part, with no braces.
 //
 // The subscript rule is applied here: all digits is an index,
 // anything else is a string key.
-pub fn parse_path(text: Str, at: Int) -> Result<[tmplval.TmplStep], tmplerr.TmplError> []
-    todo("template-nv.tmplpy.parse_path")
+pub @tier(app)
+fn parse_path(text: Str, at: Int) -> Result<[tmplval.TmplStep], tmplerr.TmplError> []
+    var steps: [tmplval.TmplStep] = []
+    let n = str.len(text)
+    var i = 0
+    while i < n and is_name_byte(str.byte_at_or(text, i, 0))
+        i = i + 1
+    if i == 0
+        return Err(TmplBadFieldPath(at))
+    steps = list.push(steps, source_step(str.slice(text, 0, i)))
+    while i < n
+        let c = str.byte_at_or(text, i, 0)
+        match c
+            46 =>
+                i = i + 1
+                let start = i
+                while i < n and is_name_byte(str.byte_at_or(text, i, 0))
+                    i = i + 1
+                if i == start
+                    return Err(TmplBadFieldPath(at + i))
+                steps = list.push(steps, tmplval.TmplStepAttr(str.slice(text, start, i)))
+            91 =>
+                let open = i
+                i = i + 1
+                let start = i
+                while i < n and str.byte_at_or(text, i, 0) != ']'
+                    i = i + 1
+                if i >= n or i == start
+                    return Err(TmplBadFieldPath(at + open))
+                steps = list.push(steps, subscript_step(str.slice(text, start, i)))
+                i = i + 1
+            _  =>
+                return Err(TmplBadFieldPath(at + i))
+    Ok(steps)
+
+// ── rendering ────────────────────────────────────────────────────────
+
+// Render against positional arguments and a named context.
+//
+// Both, because `"{0} {name}"` is legal and common. A caller with only
+// one kind passes an empty list or `TmplNone` for the other.
+pub @tier(app)
+fn render(f: TmplPyFormat, args: [tmplval.TmplValue],
+          context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError> []
+    let sb = str.builder_new()
+    var next = 0
+    var i = 0
+    while i < list.len(f.pieces)
+        let piece = f.pieces[i]
+        match piece
+            TmplPyText(start, len) =>
+                let _ = str.builder_append(sb, str.slice(f.source, start, start + len))
+            TmplPyField(field)     =>
+                let root = source_value(field, args, context, next)!
+                if is_automatic(field.source)
+                    next = next + 1
+                let value = tmplval.walk(root, field.path, field.at)!
+                let width = count_of(field.spec.width, args, context, next, field.at)!
+                next = next + count_consumes(field.spec.width)
+                let precision = count_of(field.spec.precision, args, context, next, field.at)!
+                next = next + count_consumes(field.spec.precision)
+                let resolved = tmplspec.resolve(field.spec, width, precision)
+                let text = tmplspec.render_value(resolved, converted(value, field.conversion),
+                                                 field.at)!
+                let _ = str.builder_append(sb, text)
+        i = i + 1
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    Ok(out)
+
+// The value a conversion hands the renderer.
+//
+// `!s` and `!r` change the VALUE, not the text: `{x!r:>10}` pads the
+// quoted form, which is what makes the conversion worth having. So the
+// conversion produces a `TmplValue` — a string — and the spec is
+// applied to that.
+@tier(app)
+fn converted(v: tmplval.TmplValue, c: TmplConv) -> tmplval.TmplValue
+    match c
+        TmplConvNone => v
+        _            => tmplval.TmplStr(convert(v, c))
+
+// Render into a buffer the caller owns, answering the written prefix.
+pub @tier(app)
+fn render_into(out: [u8], f: TmplPyFormat, args: [tmplval.TmplValue],
+               context: tmplval.TmplValue) -> [u8] []
+    match render(f, args, context)
+        Err(_)   => []
+        Ok(text) =>
+            let raw = bytes.from_str(text)
+            let room = list.len(out)
+            if bytes.len(raw) <= room
+                return bytes.to_byte_list(raw)
+            bytes.to_byte_list(bytes.slice(raw, 0, room))
+
+// How many bytes a render will produce.
+pub @tier(app)
+fn render_len(f: TmplPyFormat, args: [tmplval.TmplValue], context: tmplval.TmplValue) -> Int []
+    match render(f, args, context)
+        Ok(text) => str.len(text)
+        Err(_)   => 0 - 1
+
+// Parse and render in one call.
+pub @tier(app)
+fn format(source: Str, args: [tmplval.TmplValue],
+          context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError> []
+    let f = parse(source)!
+    render(f, args, context)
+
+// ── reading a parsed string ──────────────────────────────────────────
 
 // How many replacement fields the string has.
-pub fn field_count(f: TmplPyFormat) -> Int []
-    todo("template-nv.tmplpy.field_count")
+pub @tier(app)
+fn field_count(f: TmplPyFormat) -> Int []
+    var n = 0
+    for i in 0..list.len(f.pieces)
+        if is_field_piece(f.pieces[i])
+            n = n + 1
+    n
+
+// Whether a piece is a field, for a caller walking the pieces.
+@tier(app)
+fn is_field_piece(p: TmplPyPiece) -> Bool
+    match p
+        TmplPyField(_) => true
+        _              => false
+
+// Whether a piece is a field whose argument is the next positional
+// one.
+@tier(app)
+fn is_automatic_piece(p: TmplPyPiece) -> Bool
+    match p
+        TmplPyField(field) => is_automatic(field.source)
+        _                  => false
 
 // Every name the string mentions, in order of first mention, with
 // duplicates dropped.
 //
 // What a caller checks a context against before rendering.
-pub fn names_of(f: TmplPyFormat) -> [Str] []
-    todo("template-nv.tmplpy.names_of")
+pub @tier(app)
+fn names_of(f: TmplPyFormat) -> [Str] []
+    list.clone(f.names)
 
 // Whether the string uses automatic numbering — a bare `{}`.
 //
 // The fact that makes `"{} {0}"` a refusal, and the question a tool
 // asks before rewriting a string from one dialect to another.
-pub fn uses_automatic_numbering(f: TmplPyFormat) -> Bool []
-    todo("template-nv.tmplpy.uses_automatic_numbering")
+pub @tier(app)
+fn uses_automatic_numbering(f: TmplPyFormat) -> Bool []
+    var i = 0
+    var found = false
+    while i < list.len(f.pieces) and not found
+        if is_automatic_piece(f.pieces[i])
+            found = true
+        i = i + 1
+    found
 
 // Write a field back out as `str.format` source.
 //
 // From the parsed field, so a tool that rewrites one field of a
 // template leaves the rest alone.
-pub fn format_field(field: TmplField) -> Str []
-    todo("template-nv.tmplpy.format_field")
+pub @tier(app)
+fn format_field(field: TmplField) -> Str []
+    let head = field_head(field)
+    let spec = tmplspec.format_spec(field.spec, TmplDialectPython)
+    if str.len(spec) > 0
+        return "{" + head + ":" + spec + "}"
+    "{" + head + "}"
 
 // Write a literal string so that parsing it back yields itself.
 //
@@ -160,8 +699,22 @@ pub fn format_field(field: TmplField) -> Str []
 // before putting text it did not write into a format string, which is
 // otherwise an injection: a user's message containing `{0}` would
 // reach the argument list.
-pub fn escape_literal(text: Str) -> Str []
-    todo("template-nv.tmplpy.escape_literal")
+pub @tier(app)
+fn escape_literal(text: Str) -> Str []
+    let sb = str.builder_new()
+    var i = 0
+    while i < str.len(text)
+        let c = str.byte_at_or(text, i, 0)
+        match c
+            123 =>
+                let _ = str.builder_append(sb, "{{")
+            125 =>
+                let _ = str.builder_append(sb, "}}")
+            _   => str.builder_append_char(sb, c)
+        i = i + 1
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
 
 // Apply a conversion to a value, before its spec.
 //
@@ -169,5 +722,10 @@ pub fn escape_literal(text: Str) -> Str []
 // `tmplval.as_text`, `tmplval.as_debug` and an ASCII-escaping form of
 // the second, and a caller implementing its own rendering wants the
 // same three answers.
-pub fn convert(v: tmplval.TmplValue, c: TmplConv) -> Str []
-    todo("template-nv.tmplpy.convert")
+pub @tier(app)
+fn convert(v: tmplval.TmplValue, c: TmplConv) -> Str []
+    match c
+        TmplConvNone  => tmplval.as_text(v)
+        TmplConvStr   => tmplval.as_text(v)
+        TmplConvRepr  => tmplval.as_debug(v)
+        TmplConvAscii => ascii_escape(tmplval.as_debug(v))

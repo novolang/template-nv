@@ -1,15 +1,10 @@
 [package]
 name        = "template-nv"
-version     = "0.0.3"
-description = "The small, safe string-template family that is not Jinja: ${name} and {{name}} substitution with the escaping policy as a value, and three format-spec dialects — C's printf, Python's str.format mini-language and Rust's format! — parsed into ONE typed spec and rendered by one renderer into a caller's buffer.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "The small, safe string-template family that is not Jinja: ${name} and {{name}} substitution with the escaping policy as a value, and three format-spec dialects — C's printf, Python's str.format mini-language and Rust's format! — parsed into ONE typed spec and rendered by one renderer into a caller's buffer."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `core`.  Formatting is arithmetic over bytes and a caller's own
 # buffer: nothing is read, nothing is written, and a library that
@@ -26,7 +21,7 @@ category    = "text"
 tags        = ["template", "format", "printf", "strfmt", "interpolation", "no-alloc", "embedded"]
 repository  = "https://github.com/novolang/template-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -46,4 +41,4 @@ novo        = ">= 0.8.9"
 # what makes the device claim possible rather than what threatens it.
 #
 # `^0.1.1` is an ordinary caret: 0.1.1 or any later 0.1.x.
-numfmt-nv = "^0.1.1"
+numfmt-nv = "^0.2.1"

@@ -1,7 +1,5 @@
 // tmplrust.nv — Rust's `format!` spec, as the third dialect.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // WHY A THIRD DIALECT WHEN THE SECOND LOOKS THE SAME. Because it is
 // not the same, in four places that each break a template moved
 // between them:
@@ -32,7 +30,10 @@
 // render time with a `Result`. The SYNTAX is ported; the mechanism is
 // not, and it cannot be.
 
+use std.bytes
 use tmplerr
+use tmplprintf
+use tmplpy
 use tmplspec
 use tmplval
 
@@ -64,6 +65,252 @@ pub struct TmplRustFormat
     // scope.
     names: [Str]
 
+// ── the private half ─────────────────────────────────────────────────
+
+@tier(app)
+fn is_name_byte(c: Int) -> Bool
+    c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_' or c >= '0' and c <= '9'
+
+@tier(app)
+fn all_digits(s: Str) -> Bool
+    if str.len(s) == 0
+        // cov: skip — the only caller returns early for an empty head before asking.
+        return false
+    var i = 0
+    while i < str.len(s)
+        let c = str.byte_at_or(s, i, 0)
+        if c < '0' or c > '9'
+            return false
+        i = i + 1
+    true
+
+@tier(app)
+fn digits_value(s: Str) -> Int
+    var v = 0
+    var i = 0
+    while i < str.len(s)
+        v = v * 10 + (str.byte_at_or(s, i, 0) - '0')
+        i = i + 1
+    v
+
+// The source a field's head names: nothing for `{}`, digits for
+// `{0}`, and a context lookup for `{name}`.
+@tier(app)
+fn head_source(head: Str, at: Int) -> Result<tmplval.TmplSource, tmplerr.TmplError>
+    if str.len(head) == 0
+        return Ok(tmplval.TmplSourceNext)
+    var i = 0
+    while i < str.len(head)
+        if not is_name_byte(str.byte_at_or(head, i, 0))
+            return Err(TmplBadFieldPath(at))
+        i = i + 1
+    if all_digits(head)
+        return Ok(tmplval.TmplSourceIndex(digits_value(head)))
+    Ok(tmplval.TmplSourceName(head))
+
+// Where the field whose `{` is at `at` closes. Rust's spec has no
+// nested replacement field — a count is written `width$`, not
+// `{width}` — so the first `}` is the field's own.
+@tier(app)
+fn close_brace(source: Str, at: Int) -> Result<Int, tmplerr.TmplError>
+    var i = at + 1
+    let n = str.len(source)
+    while i < n
+        if str.byte_at_or(source, i, 0) == '}'
+            return Ok(i)
+        i = i + 1
+    Err(TmplUnbalancedBrace(at))
+
+// The head a source writes back out.
+@tier(app)
+fn head_of(source: tmplval.TmplSource) -> Str
+    match source
+        tmplval.TmplSourceNext       => ""
+        tmplval.TmplSourceIndex(i)   => str.from_int(i)
+        tmplval.TmplSourceName(name) => name
+
+@tier(app)
+fn is_automatic(source: tmplval.TmplSource) -> Bool
+    match source
+        tmplval.TmplSourceNext => true
+        _                      => false
+
+@tier(app)
+fn is_rust_field(p: TmplRustPiece) -> Bool
+    match p
+        TmplRustField(_) => true
+        _                => false
+
+// The spec of a field piece. The pieces that are not fields never
+// reach this — every caller asks `is_rust_field` first — so the
+// default it answers otherwise is never rendered, only held.
+@tier(app)
+fn rust_piece_spec(p: TmplRustPiece) -> tmplspec.TmplSpec
+    match p
+        TmplRustField(field) => field.spec
+        // cov: skip — called only where `is_rust_field` has already answered true.
+        _                    => tmplspec.default_spec()
+
+// The bytes a printf piece contributes when it is not a field: `%%`
+// becomes `%` and literal text is itself. The field arm never runs —
+// every caller asks `tmplprintf.is_field` first — and the empty answer
+// is what keeps the match total.
+@tier(app)
+fn printf_literal(p: tmplprintf.TmplPrintfPiece, source: Str) -> Str
+    match p
+        tmplprintf.TmplPrintfPercent          => "%"
+        tmplprintf.TmplPrintfText(start, len) => str.slice(source, start, start + len)
+        // cov: skip — called only where `tmplprintf.is_field` has already answered false.
+        _                                     => ""
+
+// The bytes a Python piece contributes when it is not a field. The
+// field arm never runs, by the same rule.
+@tier(app)
+fn py_literal(p: tmplpy.TmplPyPiece, source: Str) -> Str
+    match p
+        tmplpy.TmplPyText(start, len) => str.slice(source, start, start + len)
+        // cov: skip — called only where `tmplpy.is_field_piece` has already answered false.
+        _                             => ""
+
+// The spec of a Python field piece, under the same rule.
+@tier(app)
+fn py_piece_spec(p: tmplpy.TmplPyPiece) -> tmplspec.TmplSpec
+    match p
+        tmplpy.TmplPyField(field) => field.spec
+        // cov: skip — called only where `tmplpy.is_field_piece` has already answered true.
+        _                         => tmplspec.default_spec()
+
+// The name a count takes from the context, or `""`.
+@tier(app)
+fn count_name(c: tmplspec.TmplCount) -> Str
+    match c
+        tmplspec.TmplCountFromName(name) => name
+        _                                => ""
+
+// `names` with one more, where it is not already there.
+@tier(app)
+fn add_name(names: [Str], name: Str) -> [Str]
+    if str.len(name) == 0
+        return names[:]
+    var i = 0
+    while i < list.len(names)
+        if names[i] == name
+            return names[:]
+        i = i + 1
+    var out = list.clone(names)
+    out = list.push(out, name)
+    out
+
+// Every name a field mentions: the one it captures, and any its spec
+// takes a count from.
+@tier(app)
+fn field_names(field: TmplRustArg) -> [Str]
+    var out: [Str] = []
+    match field.source
+        tmplval.TmplSourceName(name) =>
+            out = add_name(out, name)
+        _                            =>
+            out = add_name(out, "")
+    out = add_name(out, count_name(field.spec.width))
+    add_name(out, count_name(field.spec.precision))
+
+// The value a field starts from.
+@tier(app)
+fn source_value(field: TmplRustArg, args: [tmplval.TmplValue], context: tmplval.TmplValue,
+                next: Int) -> Result<tmplval.TmplValue, tmplerr.TmplError>
+    match field.source
+        tmplval.TmplSourceNext         =>
+            if next >= list.len(args)
+                return Err(TmplMissingArgument(field.at, next))
+            Ok(args[next])
+        tmplval.TmplSourceIndex(index) =>
+            if index < 0 or index >= list.len(args)
+                return Err(TmplMissingArgument(field.at, index))
+            Ok(args[index])
+        tmplval.TmplSourceName(name)   =>
+            match tmplval.get(context, name)
+                Some(v) => Ok(v)
+                None    => Err(TmplMissingKey(field.at, name))
+
+// The number a dynamic count takes, out of the arguments or the
+// context. Zero for a count that is not dynamic, which is a value no
+// caller reads because `resolve` ignores it there.
+@tier(app)
+fn count_of(c: tmplspec.TmplCount, args: [tmplval.TmplValue], context: tmplval.TmplValue, next: Int,
+            at: Int) -> Result<Int, tmplerr.TmplError>
+    match c
+        // cov: skip — a Rust spec cannot hold a count from the next argument: `*` is not a count this dialect parses.
+        tmplspec.TmplCountFromNext       =>
+            if next >= list.len(args)
+                return Err(TmplMissingArgument(at, next))
+            tmplval.as_int(args[next], at)
+        tmplspec.TmplCountFromArg(index) =>
+            if index < 0 or index >= list.len(args)
+                return Err(TmplMissingArgument(at, index))
+            tmplval.as_int(args[index], at)
+        tmplspec.TmplCountFromName(name) =>
+            match tmplval.get(context, name)
+                Some(v) => tmplval.as_int(v, at)
+                None    => Err(TmplMissingKey(at, name))
+        _                                => Ok(0)
+
+// How many positional arguments a count consumes.
+@tier(app)
+fn count_consumes(c: tmplspec.TmplCount) -> Int
+    match c
+        // cov: skip — a Rust spec cannot hold a count from the next argument: `*` is not a count this dialect parses.
+        tmplspec.TmplCountFromNext => 1
+        _                          => 0
+
+// ── parsing and rendering ────────────────────────────────────────────
+
+// The parse, under a name of this module's own so that the calls
+// inside it cannot be read as the two imports' `parse`.
+@tier(app)
+fn parse_source(source: Str) -> Result<TmplRustFormat, tmplerr.TmplError>
+    var pieces: [TmplRustPiece] = []
+    var names: [Str] = []
+    var positional_arity = 0
+    var i = 0
+    let n = str.len(source)
+    var text_start = 0
+    while i < n
+        let c = str.byte_at_or(source, i, 0)
+        match c
+            123 if i + 1 < n and str.byte_at_or(source, i + 1, 0) == '{' =>
+                if i > text_start
+                    pieces = list.push(pieces, TmplRustText(text_start, i - text_start))
+                pieces = list.push(pieces, TmplRustText(i, 1))
+                i = i + 2
+                text_start = i
+            125 if i + 1 < n and str.byte_at_or(source, i + 1, 0) == '}' =>
+                if i > text_start
+                    pieces = list.push(pieces, TmplRustText(text_start, i - text_start))
+                pieces = list.push(pieces, TmplRustText(i, 1))
+                i = i + 2
+                text_start = i
+            123                                                          =>
+                if i > text_start
+                    pieces = list.push(pieces, TmplRustText(text_start, i - text_start))
+                let close = close_brace(source, i)!
+                let field = parse_arg(str.slice(source, i + 1, close), i)!
+                pieces = list.push(pieces, TmplRustField(field))
+                if is_automatic(field.source)
+                    positional_arity = positional_arity + 1
+                let mentioned = field_names(field)
+                for k in 0..list.len(mentioned)
+                    names = add_name(names, mentioned[k])
+                i = close + 1
+                text_start = i
+            125                                                          =>
+                return Err(TmplUnbalancedBrace(i))
+            _                                                            =>
+                i = i + 1
+    if text_start < n
+        pieces = list.push(pieces, TmplRustText(text_start, n - text_start))
+    Ok(TmplRustFormat { source: source, pieces: pieces,
+                        positional_arity: positional_arity, names: names })
+
 // Parse a `format!` string.
 //
 // ```novo
@@ -74,43 +321,109 @@ pub struct TmplRustFormat
 //         Ok(f)  => println(str.from_int(tmplrust.field_count(f)))
 //         Err(_) => println("not a format string")
 // ```
-pub fn parse(source: Str) -> Result<TmplRustFormat, tmplerr.TmplError> []
-    todo("template-nv.tmplrust.parse")
+pub @tier(app)
+fn parse(source: Str) -> Result<TmplRustFormat, tmplerr.TmplError> []
+    parse_source(source)
+
+// Parse one field's interior — the head, an optional `:`, and the
+// spec.
+@tier(app)
+fn parse_arg(text: Str, at: Int) -> Result<TmplRustArg, tmplerr.TmplError>
+    let n = str.len(text)
+    let cut = str.index(text, ":")
+    let head_end = cut ?? n
+    let source = head_source(str.slice(text, 0, head_end), at + 1)!
+    var spec = tmplspec.default_spec()
+    if let Some(at_cut) = cut
+        spec = tmplspec.parse_spec(str.slice(text, at_cut + 1, n), TmplDialectRust, at + at_cut + 1)!
+    Ok(TmplRustArg { source: source, spec: spec, at: at })
+
+// The render, under a name of this module's own for the same reason.
+@tier(app)
+fn render_format(f: TmplRustFormat, args: [tmplval.TmplValue],
+                 context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError>
+    let sb = str.builder_new()
+    var next = 0
+    var i = 0
+    while i < list.len(f.pieces)
+        let piece = f.pieces[i]
+        match piece
+            TmplRustText(start, len) =>
+                let _ = str.builder_append(sb, str.slice(f.source, start, start + len))
+            TmplRustField(field)     =>
+                let value = source_value(field, args, context, next)!
+                if is_automatic(field.source)
+                    next = next + 1
+                let width = count_of(field.spec.width, args, context, next, field.at)!
+                next = next + count_consumes(field.spec.width)
+                let precision = count_of(field.spec.precision, args, context, next, field.at)!
+                next = next + count_consumes(field.spec.precision)
+                let resolved = tmplspec.resolve(field.spec, width, precision)
+                let text = tmplspec.render_value(resolved, value, field.at)!
+                let _ = str.builder_append(sb, text)
+        i = i + 1
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    Ok(out)
 
 // Render against positional arguments and a named context.
 //
 // The context is where `format!`'s inline capture goes: a scope this
 // library cannot see becomes a map the caller built.
-pub fn render(f: TmplRustFormat, args: [tmplval.TmplValue],
-              context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError> []
-    todo("template-nv.tmplrust.render")
+pub @tier(app)
+fn render(f: TmplRustFormat, args: [tmplval.TmplValue],
+          context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError> []
+    render_format(f, args, context)
 
 // Render into a buffer the caller owns, answering the written prefix.
-pub fn render_into(out: [u8], f: TmplRustFormat, args: [tmplval.TmplValue],
-                   context: tmplval.TmplValue) -> [u8] []
-    todo("template-nv.tmplrust.render_into")
+pub @tier(app)
+fn render_into(out: [u8], f: TmplRustFormat, args: [tmplval.TmplValue],
+               context: tmplval.TmplValue) -> [u8] []
+    match render_format(f, args, context)
+        Err(_)   => []
+        Ok(text) =>
+            let raw = bytes.from_str(text)
+            let room = list.len(out)
+            if bytes.len(raw) <= room
+                return bytes.to_byte_list(raw)
+            bytes.to_byte_list(bytes.slice(raw, 0, room))
 
 // How many bytes a render will produce.
-pub fn render_len(f: TmplRustFormat, args: [tmplval.TmplValue],
-                  context: tmplval.TmplValue) -> Int []
-    todo("template-nv.tmplrust.render_len")
+pub @tier(app)
+fn render_len(f: TmplRustFormat, args: [tmplval.TmplValue], context: tmplval.TmplValue) -> Int []
+    match render_format(f, args, context)
+        Ok(text) => str.len(text)
+        Err(_)   => 0 - 1
 
 // Parse and render in one call.
-pub fn format(source: Str, args: [tmplval.TmplValue],
-              context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError> []
-    todo("template-nv.tmplrust.format")
+pub @tier(app)
+fn format(source: Str, args: [tmplval.TmplValue],
+          context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError> []
+    let f = parse_source(source)!
+    render_format(f, args, context)
 
 // How many replacement fields the string has.
-pub fn field_count(f: TmplRustFormat) -> Int []
-    todo("template-nv.tmplrust.field_count")
+pub @tier(app)
+fn field_count(f: TmplRustFormat) -> Int []
+    var n = 0
+    for i in 0..list.len(f.pieces)
+        if is_rust_field(f.pieces[i])
+            n = n + 1
+    n
 
 // Every name the string captures inline, in order of first mention.
-pub fn names_of(f: TmplRustFormat) -> [Str] []
-    todo("template-nv.tmplrust.names_of")
+pub @tier(app)
+fn names_of(f: TmplRustFormat) -> [Str] []
+    list.clone(f.names)
 
 // Write a literal string so that parsing it back yields itself.
-pub fn escape_literal(text: Str) -> Str []
-    todo("template-nv.tmplrust.escape_literal")
+//
+// The same two-character rule both brace dialects share, under this
+// module's name as well: a caller working in Rust's syntax should not
+// have to reach into `tmplpy` for it.
+pub @tier(app)
+fn escape_literal(text: Str) -> Str []
+    tmplpy.escape_literal(text)
 
 // ── the translation between the three ────────────────────────────────
 //
@@ -119,28 +432,219 @@ pub fn escape_literal(text: Str) -> Str []
 // spec is already shared, so a translation is a reparse and a reprint
 // rather than a rewriting of the padding rules.
 
-// Rewrite a format string from one dialect into another.
-//
-// Refuses rather than approximating: a `%` conversion has no Rust
-// spelling, a grouping separator has no C one, and a template that
-// silently lost either would render a different document. The refusals
-// `tmplspec.check_for` answers are the ones this returns.
-pub fn translate(source: Str, from: tmplspec.TmplDialect,
-                 to: tmplspec.TmplDialect) -> Result<Str, tmplerr.TmplError> []
-    todo("template-nv.tmplrust.translate")
-
-// Whether a translation would be exact, without performing it.
-//
-// The question a tool asks before offering to convert a project's
-// format strings, so it can list the ones it will not touch.
-pub fn is_translatable(source: Str, from: tmplspec.TmplDialect, to: tmplspec.TmplDialect) -> Bool []
-    todo("template-nv.tmplrust.is_translatable")
-
 // Every spec a format string contains, in order, whichever dialect it
 // is in.
 //
 // The seam a translation is built on, and the call a caller uses to
 // inspect a string without rendering it.
-pub fn specs_of(source: Str,
-                dialect: tmplspec.TmplDialect) -> Result<[tmplspec.TmplSpec], tmplerr.TmplError> []
-    todo("template-nv.tmplrust.specs_of")
+pub @tier(app)
+fn specs_of(source: Str,
+            dialect: tmplspec.TmplDialect) -> Result<[tmplspec.TmplSpec], tmplerr.TmplError> []
+    if dialect == tmplspec.TmplDialectPrintf
+        let f = tmplprintf.parse(source)!
+        return Ok(list.map(list.filter(f.pieces, p => tmplprintf.is_field(p)),
+                           p => tmplprintf.field_spec(p)))
+    if dialect == tmplspec.TmplDialectPython
+        let f = tmplpy.parse(source)!
+        return Ok(list.map(list.filter(f.pieces, p => tmplpy.is_field_piece(p)),
+                           p => py_piece_spec(p)))
+    let f = parse_source(source)!
+    Ok(list.map(list.filter(f.pieces, p => is_rust_field(p)), p => rust_piece_spec(p)))
+
+// The first spec in the list the dialect cannot spell.
+@tier(app)
+fn first_fault(specs: [tmplspec.TmplSpec], to: tmplspec.TmplDialect) -> ?tmplerr.TmplError
+    var i = 0
+    while i < list.len(specs)
+        let faults = tmplspec.check_for(specs[i], to)
+        if list.len(faults) > 0
+            return Some(faults[0])
+        i = i + 1
+    None
+
+// A spec as a field of a brace dialect. The head is empty and the
+// colon is the one before the spec, because a printf conversion is
+// exactly the field that names nothing and takes the next argument in
+// order.
+//
+// A spec with nothing to say writes no colon: `%d` is `{}`, not
+// `{:}`, because the conversion a brace dialect needs no words for is
+// the one its table gives the empty spec.
+@tier(app)
+fn field_as(spec: tmplspec.TmplSpec, to: tmplspec.TmplDialect) -> Str
+    let body = tmplspec.format_spec(spec, to)
+    if str.len(body) == 0
+        return "{}"
+    "{" + ":" + body + "}"
+
+// A printf string rewritten in another dialect: every conversion
+// becomes a field, every `%%` becomes a literal `%`, and every other
+// byte is literal text — which a brace dialect reads as the start of a
+// field and so has to have its braces doubled.
+@tier(app)
+fn printf_translated(source: Str, to: tmplspec.TmplDialect) -> Result<Str, tmplerr.TmplError>
+    let f = tmplprintf.parse(source)!
+    let sb = str.builder_new()
+    for i in 0..list.len(f.pieces)
+        let piece = f.pieces[i]
+        if tmplprintf.is_field(piece)
+            let _ = str.builder_append(sb, field_as(tmplprintf.field_spec(piece), to))
+        else
+            let _ = str.builder_append(sb, tmplpy.escape_literal(printf_literal(piece, f.source)))
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    Ok(out)
+
+// A brace field, which a printf conversion is exactly when the field
+// names nothing, walks nothing, converts nothing and says what kind it
+// is: printf is a positional stream of typed conversions and has no
+// other shape.
+@tier(app)
+fn printf_of(source: tmplval.TmplSource, steps: Int, conversion: Int, spec: tmplspec.TmplSpec,
+             at: Int) -> Result<Str, tmplerr.TmplError>
+    if conversion != 0
+        return Err(TmplBadFlag(at, conversion))
+    if steps > 0
+        return Err(TmplBadFlag(at, 91))
+    match source
+        tmplval.TmplSourceName(_)  => Err(TmplBadFlag(at, 123))
+        tmplval.TmplSourceIndex(_) => Err(TmplBadFlag(at, 123))
+        tmplval.TmplSourceNext     => printf_spec(spec, at)
+
+// A spec as a printf conversion, where it has a type letter to be one.
+@tier(app)
+fn printf_spec(spec: tmplspec.TmplSpec, at: Int) -> Result<Str, tmplerr.TmplError>
+    if tmplspec.is_kind(spec.kind, tmplspec.TmplKindDefault)
+        return Err(TmplBadFlag(at, 115))
+    Ok("%" + tmplspec.format_spec(spec, tmplspec.TmplDialectPrintf))
+
+// A Python field as Rust spells it. Rust has no conversion prefix, so
+// a field that carries one is refused rather than rewritten.
+@tier(app)
+fn py_field_as(field: tmplpy.TmplField) -> Result<Str, tmplerr.TmplError>
+    let byte = tmplpy.conversion_byte(field.conversion)
+    if byte != 0
+        return Err(TmplBadFlag(field.at, byte))
+    let tail = tmplspec.format_spec(field.spec, tmplspec.TmplDialectRust)
+    let head = tmplpy.field_head(field)
+    if str.len(tail) > 0
+        return Ok("{" + head + ":" + tail + "}")
+    Ok("{" + head + "}")
+
+// A Rust field as Python spells it, a `$` count becoming a nested
+// field and the debug type letter having already been refused by
+// `check_for`.
+@tier(app)
+fn rust_field_as(field: TmplRustArg) -> Result<Str, tmplerr.TmplError>
+    let tail = tmplspec.format_spec(field.spec, tmplspec.TmplDialectPython)
+    let head = head_of(field.source)
+    if str.len(tail) > 0
+        return Ok("{" + head + ":" + tail + "}")
+    Ok("{" + head + "}")
+
+// A brace string rewritten in the other brace dialect. The heads and
+// the paths are the same syntax in both, so only the specs and the
+// literals are rewritten.
+@tier(app)
+fn brace_translated(source: Str, from: tmplspec.TmplDialect,
+                    to: tmplspec.TmplDialect) -> Result<Str, tmplerr.TmplError>
+    let sb = str.builder_new()
+    var i = 0
+    if from == tmplspec.TmplDialectPython
+        let f = tmplpy.parse(source)!
+        while i < list.len(f.pieces)
+            match f.pieces[i]
+                tmplpy.TmplPyField(field)     =>
+                    let text = py_field_as(field)!
+                    let _ = str.builder_append(sb, text)
+                tmplpy.TmplPyText(start, len) =>
+                    let run = str.slice(source, start, start + len)
+                    let _ = str.builder_append(sb, tmplpy.escape_literal(run))
+            i = i + 1
+    else
+        let f = parse_source(source)!
+        while i < list.len(f.pieces)
+            match f.pieces[i]
+                TmplRustField(field)     =>
+                    let text = rust_field_as(field)!
+                    let _ = str.builder_append(sb, text)
+                TmplRustText(start, len) =>
+                    let run = str.slice(source, start, start + len)
+                    let _ = str.builder_append(sb, tmplpy.escape_literal(run))
+            i = i + 1
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    Ok(out)
+
+// A brace string rewritten as a printf one, field by field, with the
+// literals copied as they are: printf has no escape for a brace.
+@tier(app)
+fn brace_to_printf(source: Str, from: tmplspec.TmplDialect) -> Result<Str, tmplerr.TmplError>
+    let sb = str.builder_new()
+    var i = 0
+    if from == tmplspec.TmplDialectPython
+        let f = tmplpy.parse(source)!
+        while i < list.len(f.pieces)
+            match f.pieces[i]
+                tmplpy.TmplPyField(field) =>
+                    let text = printf_of(field.source, list.len(field.path),
+                                         tmplpy.conversion_byte(field.conversion),
+                                         field.spec, field.at)!
+                    let _ = str.builder_append(sb, text)
+                tmplpy.TmplPyText(_, _)   =>
+                    let _ = str.builder_append(sb, py_literal(f.pieces[i], source))
+            i = i + 1
+    else
+        let f = parse_source(source)!
+        while i < list.len(f.pieces)
+            match f.pieces[i]
+                TmplRustField(field)     =>
+                    let text = printf_of(field.source, 0, 0, field.spec, field.at)!
+                    let _ = str.builder_append(sb, text)
+                TmplRustText(start, len) =>
+                    let _ = str.builder_append(sb, str.slice(source, start, start + len))
+            i = i + 1
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    Ok(out)
+
+// A parsed string reprinted in the target dialect.
+@tier(app)
+fn rewritten(source: Str, from: tmplspec.TmplDialect,
+             to: tmplspec.TmplDialect) -> Result<Str, tmplerr.TmplError>
+    if from == tmplspec.TmplDialectPrintf
+        return printf_translated(source, to)
+    if to == tmplspec.TmplDialectPrintf
+        return brace_to_printf(source, from)
+    brace_translated(source, from, to)
+
+// Rewrite a format string from one dialect into another.
+//
+// Refuses rather than approximating: a `%` conversion has no Rust
+// spelling, a grouping separator has no C one, and a template that
+// silently lost either would render a different document. The refusals
+// `tmplspec.check_for` answers come first; after them, the shapes that
+// have no field in the target at all are `TmplBadFlag` at the field
+// that carries them — a brace field that names or indexes its
+// argument, or that carries a conversion, cannot become a printf
+// conversion, because printf is a positional stream of typed
+// conversions and `{!r}` is none of the three.
+pub @tier(app)
+fn translate(source: Str, from: tmplspec.TmplDialect,
+             to: tmplspec.TmplDialect) -> Result<Str, tmplerr.TmplError> []
+    if from == to
+        return Ok(source)
+    let specs = specs_of(source, from)!
+    match first_fault(specs, to)
+        Some(e) => Err(e)
+        None    => rewritten(source, from, to)
+
+// Whether a translation would be exact.
+//
+// The question a tool asks before offering to convert a project's
+// format strings, so it can list the ones it will not touch.
+pub @tier(app)
+fn is_translatable(source: Str, from: tmplspec.TmplDialect, to: tmplspec.TmplDialect) -> Bool []
+    match translate(source, from, to)
+        Ok(_)  => true
+        Err(_) => false

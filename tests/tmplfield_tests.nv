@@ -1,10 +1,6 @@
 // tmplfield_tests.nv — the two brace dialects, the value tree they
 // walk, and the four places they differ.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: template-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE DIFFERENCES ARE THE SUITE. Python's `str.format` and Rust's
 // `format!` look like the same language and are not, in four places
 // that each break a template moved between them. Each of the four is a
@@ -74,7 +70,7 @@ fn test_the_value_kinds_convert_the_way_a_reader_expects() [io]
 
     test.case("a bool is not a number, deliberately")
     test.assert(tmplval.is_numeric(TmplInt(1)))
-    test.assert(tmplval.is_numeric(TmplBool(true)) == false)
+    test.assert(not tmplval.is_numeric(TmplBool(true)))
     test.assert(tmplval.kind_name(TmplBool(true)) == "bool")
 
     test.case("an integer widens to a float and nothing else does")
@@ -121,7 +117,7 @@ fn test_a_python_field_is_a_source_a_path_a_conversion_and_a_spec() [io]
             test.case("two fields, and the names they mention")
             test.assert(tmplpy.field_count(f) == 2)
             test.assert(tmplpy.names_of(f) == ["user", "score"])
-            test.assert(tmplpy.uses_automatic_numbering(f) == false)
+            test.assert(not tmplpy.uses_automatic_numbering(f))
 
             test.case("and the field prints back as it was written")
             match tmplpy.parse_field("user.name!r:>10", 0)
@@ -199,8 +195,8 @@ fn test_a_translation_refuses_rather_than_approximating() [io]
                 == Ok("{:<10}"))
 
     test.case("and a grouping separator, which Rust cannot")
-    test.assert(tmplrust.is_translatable("{:,d}", TmplDialectPython,
-                                         TmplDialectRust) == false)
+    test.assert(not tmplrust.is_translatable("{:,d}", TmplDialectPython,
+                                             TmplDialectRust))
     match tmplrust.translate("{:,d}", TmplDialectPython, TmplDialectRust)
         Ok(_)  => test.assert(false)
         Err(_) => test.assert(true)

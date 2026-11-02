@@ -1,7 +1,5 @@
 // tmplspec.nv — one format spec, shared by three dialects.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THIS MODULE HOLDS THE LOAD-BEARING INTERFACE, `TmplSpec`, and it is
 // the answer to the question a reader asks first: why are C's printf,
 // Python's `str.format` and Rust's `format!` one package rather than
@@ -43,7 +41,10 @@
 // padded field. `field_len` and `pad_byte` are that, in integers, and
 // the probe builds them for a Cortex-M4.
 
+use std.bytes
+use numstr
 use tmplerr
+use tmplval
 
 // Which syntax a spec was written in, or is to be written in.
 pub enum TmplDialect
@@ -166,10 +167,796 @@ pub struct TmplSpec
     grouping: Int
     kind: TmplKind
 
+// ── the shared renderer ──────────────────────────────────────────────
+//
+// Private because the package's interface is three parsers and one
+// spec; the renderer is the package's own business. The three dialect
+// modules call it with the module name in front, which is the only
+// spelling a package-internal declaration needs.
+
+// The largest width or precision a parser will accept. A count past
+// this is a string that asked for a field it cannot have, and refusing
+// at parse time is what keeps a render from being a memory
+// exhaustion.
+const COUNT_LIMIT: Int = 1000000
+
+// The width and precision the spec's counts hold, for a renderer that
+// has already resolved them. `-1` where the count is absent.
+@tier(app)
+fn fixed_of(c: TmplCount) -> Int
+    match c
+        TmplCountFixed(v) => v
+        _                 => 0 - 1
+
+// Whether a count still has to be resolved from an argument.
+@tier(app)
+fn is_dynamic(c: TmplCount) -> Bool
+    match c
+        TmplCountAbsent   => false
+        TmplCountFixed(_) => false
+        _                 => true
+
+@tier(app)
+fn is_from_next(c: TmplCount) -> Bool
+    match c
+        TmplCountFromNext => true
+        _                 => false
+
+@tier(app)
+fn is_kind(k: TmplKind, target: TmplKind) -> Bool
+    match k
+        TmplKindDefault      => target == TmplKindDefault
+        TmplKindStr          => target == TmplKindStr
+        TmplKindDebug        => target == TmplKindDebug
+        TmplKindDec          => target == TmplKindDec
+        TmplKindHexLower     => target == TmplKindHexLower
+        TmplKindHexUpper     => target == TmplKindHexUpper
+        TmplKindOct          => target == TmplKindOct
+        TmplKindBin          => target == TmplKindBin
+        TmplKindChar         => target == TmplKindChar
+        TmplKindFixed        => target == TmplKindFixed
+        TmplKindExpLower     => target == TmplKindExpLower
+        TmplKindExpUpper     => target == TmplKindExpUpper
+        TmplKindGeneralLower => target == TmplKindGeneralLower
+        TmplKindGeneralUpper => target == TmplKindGeneralUpper
+        TmplKindPercent      => target == TmplKindPercent
+
+@tier(app)
+fn is_integer_kind(k: TmplKind) -> Bool
+    is_kind(k, TmplKindDec) or is_kind(k, TmplKindHexLower)
+        or is_kind(k, TmplKindHexUpper) or is_kind(k, TmplKindOct)
+        or is_kind(k, TmplKindBin)
+
+@tier(app)
+fn is_upper_kind(k: TmplKind) -> Bool
+    is_kind(k, TmplKindHexUpper) or is_kind(k, TmplKindExpUpper)
+        or is_kind(k, TmplKindGeneralUpper)
+
+// The alignment the renderer will use, with the value's numericness
+// supplied because a `TmplKindDefault` spec takes it from the value.
+@tier(app)
+fn align_for(s: TmplSpec, numeric: Bool) -> TmplAlign
+    match s.align
+        TmplAlignDefault =>
+            if s.zero_pad
+                TmplAlignAfterSign
+            elif numeric
+                TmplAlignRight
+            else
+                TmplAlignLeft
+        other            => other
+
+@tier(app)
+fn is_digit_byte(c: Int) -> Bool
+    c >= '0' and c <= '9'
+
+@tier(app)
+fn is_ident_start(c: Int) -> Bool
+    c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_'
+
+@tier(app)
+fn is_ident_byte(c: Int) -> Bool
+    is_ident_start(c) or is_digit_byte(c)
+
+@tier(app)
+fn all_digits(s: Str) -> Bool
+    if str.len(s) == 0
+        return false
+    var i = 0
+    while i < str.len(s)
+        if not is_digit_byte(str.byte_at_or(s, i, 0))
+            return false
+        i = i + 1
+    true
+
+// The radix a conversion counts in: 10, 16, 8, 2, or 0 where the
+// conversion is not an integer one.
+pub @tier(app)
+fn radix_of(k: TmplKind) -> Int []
+    match k
+        TmplKindDec      => 10
+        TmplKindHexLower => 16
+        TmplKindHexUpper => 16
+        TmplKindOct      => 8
+        TmplKindBin      => 2
+        _                => 0
+
+// The digit at a value, as a byte.
+@tier(app)
+fn digit_char(d: Int, upper: Bool) -> Int
+    if d < 10
+        return 48 + d
+    if upper
+        return 55 + d
+    87 + d
+
+// How many digits a non-negative integer takes in a radix.
+@tier(app)
+fn digit_bytes(v: Int, radix: Int) -> Int
+    var n = 1
+    var x = v
+    while x >= radix
+        n = n + 1
+        x = x / radix
+    n
+
+// A non-negative integer in a radix, with no sign and no prefix.
+@tier(app)
+fn int_digits(v: Int, radix: Int, upper: Bool) -> Str
+    let n = digit_bytes(v, radix)
+    var buf = bytes.zeros(n)
+    var i = n - 1
+    var x = v
+    while i >= 0
+        buf = bytes.set_u8(buf, i, digit_char(x % radix, upper))
+        x = x / radix
+        i = i - 1
+    bytes.to_str(buf)
+
+// `digits` with a separator every three from the right.
+@tier(app)
+fn group_digits(digits: Str, sep: Int) -> Str
+    let n = str.len(digits)
+    if n <= 3
+        return digits
+    let sb = str.builder_new()
+    var i = 0
+    while i < n
+        if i > 0 and (n - i) % 3 == 0
+            str.builder_append_char(sb, sep)
+        str.builder_append_char(sb, str.byte_at_or(digits, i, 48))
+        i = i + 1
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// Drop trailing zeros and then a trailing point: C's `%g` rule, and
+// Python's for `{:g}`.
+@tier(app)
+fn strip_zeros(s: Str) -> Str
+    if str.index(s, ".") == None
+        return s
+    var end = str.len(s)
+    while end > 0 and str.byte_at_or(s, end - 1, 0) == '0'
+        end = end - 1
+    if end > 0 and str.byte_at_or(s, end - 1, 0) == '.'
+        end = end - 1
+    if end == 0
+        // cov: skip — both callers pass a body whose first byte is a digit, so the scan never reaches zero.
+        return "0"
+    str.slice(s, 0, end)
+
+// The same, for the mantissa of a scientific form.
+@tier(app)
+fn strip_exp_zeros(s: Str, upper: Bool) -> Str
+    let letter = if upper
+        "E"
+    else
+        "e"
+    match str.index(s, letter)
+        // cov: skip — `exp_body` always writes the exponent letter this looks for, in the case it looks in.
+        None    => s
+        Some(i) =>
+            let mant = strip_zeros(str.slice(s, 0, i))
+            return mant + str.slice(s, i, str.len(s))
+
+// `x` — non-negative — in scientific notation with `dec` decimals.
+@tier(app)
+fn exp_body(x: Float, dec: Int, upper: Bool) -> Str
+    var e = 0
+    var m = x
+    if m > 0.0
+        while m >= 10.0
+            m = m / 10.0
+            e = e + 1
+        while m < 1.0
+            m = m * 10.0
+            e = e - 1
+    var digits = dec
+    if digits < 0
+        // cov: skip — both callers pass at least zero decimals, so this default is never taken.
+        digits = 6
+    var mant = numstr.fixed_to_str(m, digits)
+    // A mantissa that rounded up to 10.xx carries into the exponent.
+    if str.len(mant) >= 2 and str.byte_at_or(mant, 0, 0) == '1'
+        and str.byte_at_or(mant, 1, 0) == '0'
+        and (str.len(mant) == 2 or str.byte_at_or(mant, 2, 0) == '.')
+        mant = numstr.fixed_to_str(m / 10.0, digits)
+        e = e + 1
+    let mark = if upper
+        "E"
+    else
+        "e"
+    let esign = if e < 0
+        "-"
+    else
+        "+"
+    var magnitude = e
+    if magnitude < 0
+        magnitude = 0 - magnitude
+    var es = str.from_int(magnitude)
+    if str.len(es) < 2
+        es = "0" + es
+    mant + mark + esign + es
+
+// `x` — non-negative — under `%g`: whichever of fixed and scientific
+// is shorter, at `sig` significant digits, with trailing zeros kept
+// only when the alternate form asked for them.
+@tier(app)
+fn general_body(x: Float, sig: Int, upper: Bool, alternate: Bool) -> Str
+    var p = sig
+    if p < 1
+        p = 1
+    var e = 0
+    if x > 0.0
+        var m = x
+        while m >= 10.0
+            m = m / 10.0
+            e = e + 1
+        while m < 1.0
+            m = m * 10.0
+            e = e - 1
+    if e < 0 - 4 or e >= p
+        let body = exp_body(x, p - 1, upper)
+        if alternate
+            body
+        else
+            strip_exp_zeros(body, upper)
+    else
+        let body = numstr.fixed_to_str(x, p - 1 - e)
+        if alternate
+            // The alternate form keeps the point, and this is the one
+            // case where there is none to keep: a count of zero
+            // decimals is exactly what `%#g` of `100000.0` asks for,
+            // and C answers `100000.` rather than `100000`.
+            if str.index(body, ".") == None
+                return body + "."
+            body
+        else
+            strip_zeros(body)
+
+// The non-negative numbers' own text, under every float conversion.
+@tier(app)
+fn float_body(kind: TmplKind, x: Float, precision: Int, alternate: Bool) -> Str
+    var decimals = 6
+    if precision >= 0
+        decimals = precision
+    if is_kind(kind, TmplKindPercent)
+        return numstr.fixed_to_str(x * 100.0, decimals) + "%"
+    if is_kind(kind, TmplKindExpLower)
+        return exp_body(x, decimals, false)
+    if is_kind(kind, TmplKindExpUpper)
+        return exp_body(x, decimals, true)
+    if is_kind(kind, TmplKindGeneralLower)
+        return general_body(x, decimals, false, alternate)
+    if is_kind(kind, TmplKindGeneralUpper)
+        return general_body(x, decimals, true, alternate)
+    let body = numstr.fixed_to_str(x, decimals)
+    if alternate and str.index(body, ".") == None
+        return body + "."
+    body
+
+// The sign byte(s) a non-negative or negative number writes.
+@tier(app)
+fn sign_text(neg: Bool, sign: TmplSign) -> Str
+    if neg
+        return "-"
+    match sign
+        TmplSignPlus  => "+"
+        TmplSignSpace => " "
+        _             => ""
+
+// The whole padding rule, in one place.
+@tier(app)
+fn pad_field(sign: Str, prefix: Str, body: Str, width: Int, align: TmplAlign, fill: Int) -> Str
+    let head = sign + prefix
+    let content = head + body
+    let n = str.len(content)
+    if width <= n
+        return content
+    let p = width - n
+    let f = str.from_char(fill)
+    if align == TmplAlignLeft
+        return content + str.repeat(f, p)
+    if align == TmplAlignRight
+        return str.repeat(f, p) + content
+    if align == TmplAlignCenter
+        let left = p / 2
+        return str.repeat(f, left) + content + str.repeat(f, p - left)
+    if align == TmplAlignAfterSign
+        return head + str.repeat(f, p) + body
+    // cov: skip — `align_for` resolves a default alignment before `pad_field` is ever called.
+    content
+
+// The kind a value is rendered under, once a `TmplKindDefault` spec
+// has taken it from the value.
+@tier(app)
+fn value_kind(spec: TmplSpec, v: tmplval.TmplValue) -> TmplKind
+    match spec.kind
+        TmplKindDefault =>
+            match v
+                TmplInt(_)   => TmplKindDec
+                TmplFloat(_) => TmplKindFixed
+                _            => TmplKindStr
+        k               => k
+
+// ONE RENDERER. Every conversion of every dialect comes through here,
+// with a `TmplSpec` that no longer knows which syntax wrote it.
+@tier(app)
+fn render_value(spec: TmplSpec, v: tmplval.TmplValue, at: Int) -> Result<Str, tmplerr.TmplError>
+    let kind = value_kind(spec, v)
+    let numeric = is_numeric(kind)
+    let align = align_for(spec, numeric)
+    let width = width_of(spec)
+    let precision = precision_of(spec)
+    if is_kind(kind, TmplKindChar)
+        let n = tmplval.as_int(v, at)!
+        return Ok(pad_field("", "", str.from_char(n), width, align, spec.fill))
+    if is_kind(kind, TmplKindStr) or is_kind(kind, TmplKindDebug)
+        var body = ""
+        if is_kind(kind, TmplKindDebug)
+            body = tmplval.as_debug(v)
+        else
+            body = tmplval.as_text(v)
+        if precision >= 0 and str.len(body) > precision
+            body = str.slice(body, 0, precision)
+        return Ok(pad_field("", "", body, width, align, spec.fill))
+    if is_integer_kind(kind)
+        let n = tmplval.as_int(v, at)!
+        let neg = n < 0
+        var magnitude = n
+        if neg
+            magnitude = 0 - n
+        var digits = int_digits(magnitude, radix_of(kind), is_upper_kind(kind))
+        if spec.grouping != 0 and radix_of(kind) == 10
+            digits = group_digits(digits, spec.grouping)
+        var prefix = ""
+        if spec.alternate and n != 0
+            prefix = alternate_prefix(spec)
+        return Ok(pad_field(sign_text(neg, spec.sign), prefix, digits,
+                            width, align, spec.fill))
+    // Everything left is a float conversion.
+    let x = tmplval.as_float(v, at)!
+    if is_kind(spec.kind, TmplKindDefault) and precision < 0
+        return Ok(pad_field("", "", str.from_float(x), width, align, spec.fill))
+    let neg = x < 0.0
+    var magnitude = x
+    if neg
+        magnitude = 0.0 - x
+    Ok(pad_field(sign_text(neg, spec.sign), "",
+                 float_body(kind, magnitude, precision, spec.alternate),
+                 width, align, spec.fill))
+
+// ── parsing and printing a spec ──────────────────────────────────────
+
+// The conversion a printf letter names, or a refusal.
+@tier(app)
+fn printf_kind_of(c: Int, at: Int) -> Result<TmplKind, tmplerr.TmplError>
+    if c == 'd' or c == 'i' or c == 'u'
+        return Ok(TmplKindDec)
+    if c == 'x'
+        return Ok(TmplKindHexLower)
+    if c == 'X'
+        return Ok(TmplKindHexUpper)
+    if c == 'o'
+        return Ok(TmplKindOct)
+    if c == 'b'
+        return Ok(TmplKindBin)
+    if c == 'c'
+        return Ok(TmplKindChar)
+    if c == 's'
+        return Ok(TmplKindStr)
+    if c == 'f' or c == 'F'
+        return Ok(TmplKindFixed)
+    if c == 'e'
+        return Ok(TmplKindExpLower)
+    if c == 'E'
+        return Ok(TmplKindExpUpper)
+    if c == 'g'
+        return Ok(TmplKindGeneralLower)
+    if c == 'G'
+        return Ok(TmplKindGeneralUpper)
+    Err(TmplUnknownConversion(at, c))
+
+@tier(app)
+fn is_length_modifier(c: Int) -> Bool
+    c == 'h' or c == 'l' or c == 'z' or c == 'j' or c == 't' or c == 'L'
+
+@tier(app)
+fn parse_printf_spec(text: Str, at: Int) -> Result<TmplSpec, tmplerr.TmplError>
+    var fill = 32
+    var align = TmplAlignDefault
+    var sign = TmplSignMinus
+    var alternate = false
+    var zero_pad = false
+    var width = TmplCountAbsent
+    var precision = TmplCountAbsent
+    var kind = TmplKindDefault
+    let n = str.len(text)
+    var i = 0
+    var saw_zero = false
+    var saw_minus = false
+    var in_flags = true
+    while in_flags and i < n
+        let c = str.byte_at_or(text, i, 0)
+        match c
+            45 =>
+                align = TmplAlignLeft
+                saw_minus = true
+                i = i + 1
+            43 =>
+                sign = TmplSignPlus
+                i = i + 1
+            32 =>
+                sign = TmplSignSpace
+                i = i + 1
+            35 =>
+                alternate = true
+                i = i + 1
+            48 =>
+                zero_pad = true
+                saw_zero = true
+                i = i + 1
+            _  =>
+                in_flags = false
+    if saw_zero and not saw_minus
+        fill = 48
+    if i < n and str.byte_at_or(text, i, 0) == '*'
+        width = TmplCountFromNext
+        i = i + 1
+    else
+        var w = 0
+        var any = false
+        while i < n and is_digit_byte(str.byte_at_or(text, i, 0))
+            w = w * 10 + (str.byte_at_or(text, i, 0) - '0')
+            any = true
+            i = i + 1
+        if w > COUNT_LIMIT
+            return Err(TmplBadCount(at + i, COUNT_LIMIT))
+        if any
+            width = TmplCountFixed(w)
+    if i < n and str.byte_at_or(text, i, 0) == '.'
+        i = i + 1
+        if i < n and str.byte_at_or(text, i, 0) == '*'
+            precision = TmplCountFromNext
+            i = i + 1
+        else
+            var p = 0
+            while i < n and is_digit_byte(str.byte_at_or(text, i, 0))
+                p = p * 10 + (str.byte_at_or(text, i, 0) - '0')
+                i = i + 1
+            if p > COUNT_LIMIT
+                return Err(TmplBadCount(at + i, COUNT_LIMIT))
+            precision = TmplCountFixed(p)
+    while i < n and is_length_modifier(str.byte_at_or(text, i, 0))
+        i = i + 1
+    if i >= n
+        return Err(TmplTruncatedField(at + i))
+    let c = str.byte_at_or(text, i, 0)
+    if c == 'n'
+        return Err(TmplWriteBackRefused(at + i))
+    let k = printf_kind_of(c, at + i)!
+    kind = k
+    i = i + 1
+    if i < n
+        return Err(TmplUnknownConversion(at + i, str.byte_at_or(text, i, 0)))
+    // C pads a text field on the left before the content, and that is
+    // the one default the two brace dialects do not share: `%8s` of
+    // "ada" is glibc's `     ada`, where Rust's `{:8}` and Python's
+    // `{:8s}` put the spaces on the right. The alignment is written into
+    // the spec, so a translation carries it: `%8s` reaches Rust as
+    // `{:>8}` rather than `{:8}`.
+    if is_kind(kind, TmplKindStr) and not saw_minus and width != TmplCountAbsent
+        align = TmplAlignRight
+    // And nothing to ask `check_for` here: `printf_kind_of` names no
+    // conversion this dialect cannot spell, a count from an argument is
+    // written only as `*`, and its other refusals are about an align,
+    // a fill or a grouping this grammar cannot write.
+    let s = TmplSpec { fill: fill, align: align, sign: sign, alternate: alternate,
+                       zero_pad: zero_pad, width: width, precision: precision,
+                       grouping: 0, kind: kind }
+    Ok(s)
+@tier(app)
+fn is_align_byte(c: Int) -> Bool
+    c == '<' or c == '>' or c == '^' or c == '='
+
+// Whether an alignment byte may be written in this brace dialect.
+//
+// `=` is Python's, and pads after the sign. Rust has no such byte, and
+// refuses a format string that carries one, so this dialect refuses it
+// where it is written rather than reading Python's meaning into it.
+@tier(app)
+fn is_align_byte_here(c: Int, rust: Bool) -> Bool
+    is_align_byte(c) and (not rust or c != '=')
+
+@tier(app)
+fn align_of_byte(c: Int) -> TmplAlign
+    if c == '<'
+        return TmplAlignLeft
+    if c == '>'
+        return TmplAlignRight
+    if c == '^'
+        return TmplAlignCenter
+    TmplAlignAfterSign
+
+// A count read out of the text, with where the reading stopped.
+//
+// A struct rather than a pair of return values, because the two are
+// read together and a caller that got them the wrong way round would
+// parse on from the middle of the count it just read.
+struct SpecCount
+    count: TmplCount
+    next: Int
+
+// A count written as a nested field — `>{w}`, `{:{i}}`, `{}` — with
+// the offset of its opening brace, so a second level is refused where
+// it is written.
+@tier(app)
+fn nested_count(text: Str, from: Int, at: Int) -> Result<SpecCount, tmplerr.TmplError>
+    var j = from + 1
+    let n = str.len(text)
+    while j < n and str.byte_at_or(text, j, 0) != '}'
+        if str.byte_at_or(text, j, 0) == '{'
+            return Err(TmplNestingTooDeep(at + j, 1))
+        j = j + 1
+    if j >= n
+        return Err(TmplUnbalancedBrace(at + from))
+    let inner = str.slice(text, from + 1, j)
+    if str.len(inner) == 0
+        return Ok(SpecCount { count: TmplCountFromNext, next: j + 1 })
+    if all_digits(inner)
+        return Ok(SpecCount { count: TmplCountFromArg(parse_int(inner)), next: j + 1 })
+    Ok(SpecCount { count: TmplCountFromName(inner), next: j + 1 })
+
+// The count a brace dialect writes as a nested field, or the refusal
+// that field earns there.
+//
+// `{}` and `{1}` are Python's spelling of a count taken from an
+// argument. Rust spells the same count `1$` or `w$`, and refuses a
+// nested field where a count belongs, so this dialect refuses one here
+// rather than reading Python's meaning into it: the argument Python
+// would consume is not the one Rust would name.
+@tier(app)
+fn nested_spec_count(text: Str, i: Int, at: Int, rust: Bool) -> Result<SpecCount, tmplerr.TmplError>
+    if rust
+        return Err(TmplBadFlag(at + i, 123))
+    nested_count(text, i, at)
+
+@tier(app)
+fn parse_int(s: Str) -> Int
+    var v = 0
+    var i = 0
+    while i < str.len(s)
+        v = v * 10 + (str.byte_at_or(s, i, 0) - '0')
+        i = i + 1
+    v
+
+// Where a Rust `name$` count ends, or `-1` when the identifier at
+// `from` is not one.
+//
+// The lookahead is load-bearing rather than an optimisation. A Rust
+// spec's width and its type letter are both written as letters, and
+// `{:x}` is the second one: an identifier is a count only when the
+// `$` that no type letter has is there. Without this, `{:x}`, `{:d}`
+// and `{n:e}` are read as a count whose `$` is missing.
+@tier(app)
+fn named_count_end(text: Str, from: Int) -> ?Int
+    var j = from
+    let n = str.len(text)
+    while j < n and is_ident_byte(str.byte_at_or(text, j, 0))
+        j = j + 1
+    if j < n and str.byte_at_or(text, j, 0) == '$'
+        return Some(j)
+    None
+
+// `name$` in Rust, where the count comes from a named argument.
+//
+// Called only where `named_count_end` has already answered that the
+// `$` is there.
+@tier(app)
+fn named_count(text: Str, from: Int) -> SpecCount
+    let j = named_count_end(text, from) ?? from
+    let name = str.slice(text, from, j)
+    if all_digits(name)
+        return SpecCount { count: TmplCountFromArg(parse_int(name)), next: j + 1 }
+    SpecCount { count: TmplCountFromName(name), next: j + 1 }
+
+@tier(app)
+fn parse_braced_spec(text: Str, at: Int, rust: Bool) -> Result<TmplSpec, tmplerr.TmplError>
+    var fill = 32
+    var align = TmplAlignDefault
+    var sign = TmplSignMinus
+    var alternate = false
+    var zero_pad = false
+    var width = TmplCountAbsent
+    var precision = TmplCountAbsent
+    var grouping = 0
+    var kind = TmplKindDefault
+    let n = str.len(text)
+    var i = 0
+    if n >= 2 and is_align_byte_here(str.byte_at_or(text, 1, 0), rust)
+        fill = str.byte_at_or(text, 0, 0)
+        align = align_of_byte(str.byte_at_or(text, 1, 0))
+        i = 2
+    elif n >= 1 and is_align_byte_here(str.byte_at_or(text, 0, 0), rust)
+        align = align_of_byte(str.byte_at_or(text, 0, 0))
+        i = 1
+    match str.byte_at_or(text, i, 0)
+        43             =>
+            sign = TmplSignPlus
+            i = i + 1
+        45             =>
+            sign = TmplSignMinus
+            i = i + 1
+        32 if not rust =>
+            sign = TmplSignSpace
+            i = i + 1
+        _              => ()
+    if i < n and str.byte_at_or(text, i, 0) == '#'
+        alternate = true
+        i = i + 1
+    // The zero flag, unless the `0` opens a count instead. Rust spells
+    // a width from an argument `0$`, and rustc reads that as argument
+    // zero rather than as the flag: `format!("{:0$}", 42)` pads to 42
+    // columns. The `$` is what tells the two apart, and it is the same
+    // lookahead that separates `{:x}` from a named width.
+    if i < n and str.byte_at_or(text, i, 0) == '0'
+        and not (rust and named_count_end(text, i) != None)
+        zero_pad = true
+        fill = 48
+        i = i + 1
+    if i < n and str.byte_at_or(text, i, 0) == '{'
+        let r = nested_spec_count(text, i, at, rust)!
+        width = r.count
+        i = r.next
+    elif i < n and rust and named_count_end(text, i) != None
+        let r = named_count(text, i)
+        width = r.count
+        i = r.next
+    else
+        var w = 0
+        while i < n and is_digit_byte(str.byte_at_or(text, i, 0))
+            w = w * 10 + (str.byte_at_or(text, i, 0) - '0')
+            i = i + 1
+        if w > COUNT_LIMIT
+            return Err(TmplBadCount(at + i, COUNT_LIMIT))
+        if w > 0
+            width = TmplCountFixed(w)
+            // cov: skip — a digit-led count followed by `$` is read by the named-count branch above.
+            if rust and i < n and str.byte_at_or(text, i, 0) == '$'
+                width = TmplCountFromArg(w)
+                i = i + 1
+    if i < n and str.byte_at_or(text, i, 0) == '.'
+        i = i + 1
+        if i < n and str.byte_at_or(text, i, 0) == '{'
+            let r = nested_spec_count(text, i, at, rust)!
+            precision = r.count
+            i = r.next
+        elif i < n and rust and named_count_end(text, i) != None
+            let r = named_count(text, i)
+            precision = r.count
+            i = r.next
+        else
+            var p = 0
+            while i < n and is_digit_byte(str.byte_at_or(text, i, 0))
+                p = p * 10 + (str.byte_at_or(text, i, 0) - '0')
+                i = i + 1
+            if p > COUNT_LIMIT
+                return Err(TmplBadCount(at + i, COUNT_LIMIT))
+            precision = TmplCountFixed(p)
+            // cov: skip — a digit-led count followed by `$` is read by the named-count branch above.
+            if rust and i < n and str.byte_at_or(text, i, 0) == '$'
+                precision = TmplCountFromArg(p)
+                i = i + 1
+    if i < n and not rust and (str.byte_at_or(text, i, 0) == ',' or str.byte_at_or(text, i, 0) == '_')
+        grouping = str.byte_at_or(text, i, 0)
+        i = i + 1
+    if i < n
+        let c = str.byte_at_or(text, i, 0)
+        kind = braced_kind_of(c, at + i, rust)!
+        i = i + 1
+    if i < n
+        return Err(TmplUnknownConversion(at + i, str.byte_at_or(text, i, 0)))
+    // Nothing to ask `check_for` here: the letter step above asked the
+    // printer's own table, and a count from an argument is read only in
+    // the spelling the dialect gives it, so a spec that parsed this far
+    // is one this dialect can write back. `check_for` is for specs BUILT
+    // rather than parsed, which is where translation meets a spelling it
+    // cannot use.
+    let s = TmplSpec { fill: fill, align: align, sign: sign, alternate: alternate,
+                       zero_pad: zero_pad, width: width, precision: precision,
+                       grouping: grouping, kind: kind }
+    Ok(s)
+
+// The kind a conversion letter names, in no dialect in particular.
+//
+// `F` is resolved here and not by the caller: both brace dialects
+// accept it, upper and lower print the same number unless it is an
+// infinity or a NaN, and this package writes no such value.
+@tier(app)
+fn braced_letter_kind(c: Int, at: Int) -> Result<TmplKind, tmplerr.TmplError>
+    if c == 's'
+        return Ok(TmplKindStr)
+    if c == 'd'
+        return Ok(TmplKindDec)
+    if c == 'x'
+        return Ok(TmplKindHexLower)
+    if c == 'X'
+        return Ok(TmplKindHexUpper)
+    if c == 'o'
+        return Ok(TmplKindOct)
+    if c == 'b'
+        return Ok(TmplKindBin)
+    if c == 'c'
+        return Ok(TmplKindChar)
+    if c == 'f' or c == 'F'
+        return Ok(TmplKindFixed)
+    if c == 'e'
+        return Ok(TmplKindExpLower)
+    if c == 'E'
+        return Ok(TmplKindExpUpper)
+    if c == 'g'
+        return Ok(TmplKindGeneralLower)
+    if c == 'G'
+        return Ok(TmplKindGeneralUpper)
+    if c == '%'
+        return Ok(TmplKindPercent)
+    if c == '?'
+        return Ok(TmplKindDebug)
+    Err(TmplUnknownConversion(at, c))
+
+// The kind a conversion letter names in ONE brace dialect, or the
+// refusal that letter earns there.
+//
+// The letter table the printer writes from is asked, so a dialect's
+// parser accepts exactly the letters its printer can spell — nothing a
+// round trip would drop, and nothing the other dialect added. `{:d}`
+// and `{:s}` are Python's, `{:?}`, `{:x}` and `{:o}` are Rust's, and
+// `{:g}`, `{:c}` and `{:s}` are refused where they are written instead
+// of being read as something the dialect can spell. The exceptions the
+// printer's table cannot express are named below.
+@tier(app)
+fn braced_kind_of(c: Int, at: Int, rust: Bool) -> Result<TmplKind, tmplerr.TmplError>
+    let k = braced_letter_kind(c, at)!
+    let dialect = if rust
+        TmplDialectRust
+    else
+        TmplDialectPython
+    if kind_letter(k, dialect) == Some(c)
+        return Ok(k)
+    // The one letter a dialect spells twice: `F` is Python's `f`, and
+    // the printer writes the lower one back.
+    if c == 'F' and not rust
+        return Ok(k)
+    Err(TmplUnknownConversion(at, c))
+
 // A spec that formats a value the way the dialect would with no spec
 // at all.
-pub fn default_spec() -> TmplSpec []
-    todo("template-nv.tmplspec.default_spec")
+pub @tier(app)
+fn default_spec() -> TmplSpec []
+    TmplSpec { fill: 32, align: TmplAlignDefault, sign: TmplSignMinus,
+               alternate: false, zero_pad: false, width: TmplCountAbsent,
+               precision: TmplCountAbsent, grouping: 0, kind: TmplKindDefault }
 
 // Parse the spec part of a field, in a named dialect.
 //
@@ -187,17 +974,181 @@ pub fn default_spec() -> TmplSpec []
 //         Ok(s)  => println(tmplspec.format_spec(s, TmplDialectPrintf))
 //         Err(_) => println("not a format spec")
 // ```
-pub fn parse_spec(text: Str, dialect: TmplDialect,
-                  at: Int) -> Result<TmplSpec, tmplerr.TmplError> []
-    todo("template-nv.tmplspec.parse_spec")
+pub @tier(app)
+fn parse_spec(text: Str, dialect: TmplDialect, at: Int) -> Result<TmplSpec, tmplerr.TmplError> []
+    match dialect
+        TmplDialectPrintf => parse_printf_spec(text, at)
+        TmplDialectPython => parse_braced_spec(text, at, false)
+        TmplDialectRust   => parse_braced_spec(text, at, true)
+
+// The direction of an alignment, as the byte a braced dialect writes.
+@tier(app)
+fn align_byte(a: TmplAlign) -> Int
+    match a
+        TmplAlignLeft      => '<'
+        TmplAlignRight     => '>'
+        TmplAlignCenter    => '^'
+        TmplAlignAfterSign => '='
+        // cov: skip — `align_byte` is called only for an alignment that is not the default.
+        TmplAlignDefault   => '>'
+
+// The type letter a kind is spelled with, or `None` where the dialect
+// has none for it.
+@tier(app)
+fn kind_letter(k: TmplKind, dialect: TmplDialect) -> ?Int
+    if is_kind(k, TmplKindStr)
+        if dialect == TmplDialectRust
+            return None
+        return Some('s')
+    if is_kind(k, TmplKindDebug)
+        if dialect == TmplDialectRust
+            return Some('?')
+        return None
+    if is_kind(k, TmplKindDefault)
+        return None
+    if is_kind(k, TmplKindChar)
+        if dialect == TmplDialectRust
+            return None
+        return Some('c')
+    if is_kind(k, TmplKindDec)
+        if dialect == TmplDialectPrintf or dialect == TmplDialectPython
+            return Some('d')
+        return None
+    if is_kind(k, TmplKindHexLower)
+        return Some('x')
+    if is_kind(k, TmplKindHexUpper)
+        return Some('X')
+    if is_kind(k, TmplKindOct)
+        return Some('o')
+    if is_kind(k, TmplKindBin)
+        return Some('b')
+    if is_kind(k, TmplKindFixed)
+        if dialect == TmplDialectRust
+            return None
+        return Some('f')
+    if is_kind(k, TmplKindExpLower)
+        return Some('e')
+    if is_kind(k, TmplKindExpUpper)
+        return Some('E')
+    if is_kind(k, TmplKindGeneralLower)
+        if dialect == TmplDialectRust
+            return None
+        return Some('g')
+    if is_kind(k, TmplKindGeneralUpper)
+        if dialect == TmplDialectRust
+            return None
+        return Some('G')
+    if dialect == TmplDialectRust
+        return None
+    Some('%')
+
+// A count written back out, in a braced dialect's spelling.
+//
+// A count taken from the next argument is `{}` in Python's dialect,
+// which is where a brace dialect writes one: a field's value is read
+// before the counts that size it, so the `{}` a count spells comes
+// second, exactly as CPython reads `"{:{}}"`.
+@tier(app)
+fn count_text(c: TmplCount, rust: Bool) -> Str
+    match c
+        TmplCountAbsent      => ""
+        TmplCountFixed(v)    => str.from_int(v)
+        TmplCountFromNext    => if rust
+            // Rust spells a count from the next argument `*`, and this
+            // package reads one before the value it sizes — Python's
+            // order — which is why `check_for` refuses to hand a
+            // translation one. Written as `*` rather than as a
+            // positional reference because `{:0$}` would name an
+            // argument by POSITION, a different count.
+            "*"
+        else
+            "{}"
+        TmplCountFromArg(i)  => if rust
+            str.from_int(i) + "$"
+        else
+            "{" + str.from_int(i) + "}"
+        TmplCountFromName(n) => if rust
+            n + "$"
+        else
+            "{" + n + "}"
+
+@tier(app)
+fn format_printf_spec(s: TmplSpec) -> Str
+    let sb = str.builder_new()
+    if s.align == TmplAlignLeft
+        str.builder_append(sb, "-")
+    if s.sign == TmplSignPlus
+        str.builder_append(sb, "+")
+    if s.sign == TmplSignSpace
+        str.builder_append(sb, " ")
+    if s.alternate
+        str.builder_append(sb, "#")
+    if s.zero_pad
+        str.builder_append(sb, "0")
+    if is_from_next(s.width)
+        str.builder_append(sb, "*")
+    elif s.width != TmplCountAbsent
+        str.builder_append(sb, count_text(s.width, false))
+    if s.precision != TmplCountAbsent
+        str.builder_append(sb, ".")
+        if is_from_next(s.precision)
+            str.builder_append(sb, "*")
+        else
+            str.builder_append(sb, count_text(s.precision, false))
+    if let Some(letter) = kind_letter(s.kind, TmplDialectPrintf)
+        str.builder_append_char(sb, letter)
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+@tier(app)
+fn format_braced_spec(s: TmplSpec, rust: Bool) -> Str
+    let sb = str.builder_new()
+    if s.align != TmplAlignDefault
+        if s.fill != ' '
+            str.builder_append_char(sb, s.fill)
+        str.builder_append_char(sb, align_byte(s.align))
+    if s.sign == TmplSignPlus
+        str.builder_append(sb, "+")
+    if s.sign == TmplSignSpace
+        str.builder_append(sb, " ")
+    if s.alternate
+        str.builder_append(sb, "#")
+    if s.zero_pad
+        str.builder_append(sb, "0")
+    str.builder_append(sb, count_text(s.width, rust))
+    if not rust and s.grouping != 0
+        str.builder_append_char(sb, s.grouping)
+    if s.precision != TmplCountAbsent
+        str.builder_append(sb, ".")
+        str.builder_append(sb, count_text(s.precision, rust))
+    if not rust and is_kind(s.kind, TmplKindPercent)
+        str.builder_append(sb, "%")
+    else
+        if let Some(letter) = kind_letter(s.kind, (if rust then TmplDialectRust else TmplDialectPython))
+            str.builder_append_char(sb, letter)
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
 
 // Write a spec back out in a dialect.
 //
 // The translation this package exists to make possible: a spec parsed
 // from `%-8.3f` prints as `<8.3` in Rust's dialect. `check_for` first,
 // because a spec the dialect cannot spell has no honest printing.
-pub fn format_spec(s: TmplSpec, dialect: TmplDialect) -> Str []
-    todo("template-nv.tmplspec.format_spec")
+pub @tier(app)
+fn format_spec(s: TmplSpec, dialect: TmplDialect) -> Str []
+    match dialect
+        TmplDialectPrintf => format_printf_spec(s)
+        TmplDialectPython => format_braced_spec(s, false)
+        TmplDialectRust   => format_braced_spec(s, true)
+
+// A spec the dialect cannot spell, with no position to point at: the
+// bytes are named, not located, because a spec checked after it was
+// parsed does not know where it was written.
+@tier(app)
+fn unspellable(flag: Int) -> tmplerr.TmplError
+    TmplBadFlag(0 - 1, flag)
 
 // Whether a dialect can express this spec, and what it cannot.
 //
@@ -205,8 +1156,64 @@ pub fn format_spec(s: TmplSpec, dialect: TmplDialect) -> Str []
 // no grouping separator and no `%` conversion; C has no centring and
 // no fill character other than a space or a zero; Python has no `?`.
 // An empty list is a spec the dialect can spell exactly.
-pub fn check_for(s: TmplSpec, dialect: TmplDialect) -> [tmplerr.TmplError] []
-    todo("template-nv.tmplspec.check_for")
+pub @tier(app)
+fn check_for(s: TmplSpec, dialect: TmplDialect) -> [tmplerr.TmplError] []
+    var out: [tmplerr.TmplError] = []
+    if dialect == TmplDialectPrintf
+        if s.align == TmplAlignCenter
+            out = list.push(out, unspellable(94))
+        if s.align == TmplAlignAfterSign and not s.zero_pad
+            out = list.push(out, unspellable(61))
+        if s.fill != ' ' and s.fill != '0'
+            out = list.push(out, unspellable(s.fill))
+        if s.grouping != 0
+            out = list.push(out, unspellable(s.grouping))
+        if is_kind(s.kind, TmplKindDebug)
+            out = list.push(out, unspellable(63))
+        if is_kind(s.kind, TmplKindPercent)
+            out = list.push(out, unspellable(37))
+        if is_unnamed_count(s.width) or is_unnamed_count(s.precision)
+            out = list.push(out, unspellable(123))
+    if dialect == TmplDialectPython
+        if is_kind(s.kind, TmplKindDebug)
+            out = list.push(out, unspellable(63))
+    if dialect == TmplDialectRust
+        // `=` pads after the sign. Rust has no such byte and refuses a
+        // format string that carries one, which is the same refusal
+        // `parse_braced_spec` gives a `{:=7}` written in Rust's dialect:
+        // a spec carrying this alignment has no Rust spelling to reach.
+        if s.align == TmplAlignAfterSign
+            out = list.push(out, unspellable(61))
+        if s.grouping != 0
+            out = list.push(out, unspellable(s.grouping))
+        if s.sign == TmplSignSpace
+            out = list.push(out, unspellable(32))
+        if is_kind(s.kind, TmplKindPercent)
+            out = list.push(out, unspellable(37))
+        if is_kind(s.kind, TmplKindChar)
+            out = list.push(out, unspellable(99))
+        if is_kind(s.kind, TmplKindGeneralLower) or is_kind(s.kind, TmplKindGeneralUpper)
+            out = list.push(out, unspellable(103))
+        // A count taken from the next argument has no Rust spelling that
+        // means it here. C's `*` consumes the argument before the value,
+        // and Rust's `1$` names one by position — the two agree only by
+        // accident, and the accident is silent, which is the one thing a
+        // translation may not be. Rust's `{:.*}` is the one near miss:
+        // it takes the same argument C's `.*` does, but this package
+        // reads a brace field's value before its counts, which is
+        // Python's order (`{:{}}`), so the spec would mean something
+        // else to the renderer that has to read it.
+        if is_from_next(s.width) or is_from_next(s.precision)
+            out = list.push(out, unspellable(36))
+    out
+
+// A count that names an argument no positional stream can supply.
+@tier(app)
+fn is_unnamed_count(c: TmplCount) -> Bool
+    match c
+        TmplCountFromArg(_)  => true
+        TmplCountFromName(_) => true
+        _                    => false
 
 // The spec with every count resolved to a fixed number.
 //
@@ -214,24 +1221,49 @@ pub fn check_for(s: TmplSpec, dialect: TmplDialect) -> [tmplerr.TmplError] []
 // renderer works on resolved specs only, which is what keeps the
 // argument walk in one place instead of inside the padding
 // arithmetic.
-pub fn resolve(s: TmplSpec, width: Int, precision: Int) -> TmplSpec []
-    todo("template-nv.tmplspec.resolve")
+pub @tier(app)
+fn resolve(s: TmplSpec, width: Int, precision: Int) -> TmplSpec []
+    var w = s.width
+    var align = s.align
+    if is_dynamic(s.width)
+        if width < 0
+            align = TmplAlignLeft
+            w = TmplCountFixed(0 - width)
+        else
+            w = TmplCountFixed(width)
+    var p = s.precision
+    if is_dynamic(s.precision)
+        if precision < 0
+            p = TmplCountAbsent
+        else
+            p = TmplCountFixed(precision)
+    TmplSpec { fill: s.fill, align: align, sign: s.sign, alternate: s.alternate,
+               zero_pad: s.zero_pad, width: w, precision: p,
+               grouping: s.grouping, kind: s.kind }
 
 // How many arguments the spec's counts consume from the positional
 // list: 0, 1 or 2.
 //
 // What a caller counts arguments with before rendering, and the reason
 // `TmplTooFewArguments` can be answered before a byte is written.
-pub fn count_arity(s: TmplSpec) -> Int []
-    todo("template-nv.tmplspec.count_arity")
+pub @tier(app)
+fn count_arity(s: TmplSpec) -> Int []
+    var n = 0
+    if is_from_next(s.width)
+        n = n + 1
+    if is_from_next(s.precision)
+        n = n + 1
+    n
 
 // The width as a number, or `-1` where it is absent or unresolved.
-pub fn width_of(s: TmplSpec) -> Int []
-    todo("template-nv.tmplspec.width_of")
+pub @tier(app)
+fn width_of(s: TmplSpec) -> Int []
+    fixed_of(s.width)
 
 // The precision as a number, or `-1` where it is absent or unresolved.
-pub fn precision_of(s: TmplSpec) -> Int []
-    todo("template-nv.tmplspec.precision_of")
+pub @tier(app)
+fn precision_of(s: TmplSpec) -> Int []
+    fixed_of(s.precision)
 
 // The alignment the renderer will actually use, with
 // `TmplAlignDefault` resolved against the conversion.
@@ -239,27 +1271,34 @@ pub fn precision_of(s: TmplSpec) -> Int []
 // Right for the numeric kinds, left for the rest — and
 // `TmplAlignAfterSign` where `zero_pad` is set, which is the rule that
 // makes `%08d` of `-42` come out `-0000042`.
-pub fn effective_align(s: TmplSpec) -> TmplAlign []
-    todo("template-nv.tmplspec.effective_align")
+pub @tier(app)
+fn effective_align(s: TmplSpec) -> TmplAlign []
+    align_for(s, is_numeric(s.kind))
 
 // Whether the conversion produces a number, which is what decides the
 // default alignment and whether a sign is written at all.
-pub fn is_numeric(k: TmplKind) -> Bool []
-    todo("template-nv.tmplspec.is_numeric")
-
-// The radix a conversion counts in: 10, 16, 8, 2, or 0 where the
-// conversion is not an integer one.
-//
-// Published because it is what a caller passes numfmt-nv's `digits`,
-// and a second table of the same four numbers is a second place for
-// them to be wrong.
-pub fn radix_of(k: TmplKind) -> Int []
-    todo("template-nv.tmplspec.radix_of")
+pub @tier(app)
+fn is_numeric(k: TmplKind) -> Bool []
+    is_integer_kind(k) or is_kind(k, TmplKindChar)
+        or is_kind(k, TmplKindFixed) or is_kind(k, TmplKindExpLower)
+        or is_kind(k, TmplKindExpUpper) or is_kind(k, TmplKindGeneralLower)
+        or is_kind(k, TmplKindGeneralUpper) or is_kind(k, TmplKindPercent)
 
 // The alternate-form prefix a conversion writes: `"0x"`, `"0b"`,
 // `"0o"`, or `""`.
-pub fn alternate_prefix(s: TmplSpec) -> Str []
-    todo("template-nv.tmplspec.alternate_prefix")
+pub @tier(app)
+fn alternate_prefix(s: TmplSpec) -> Str []
+    if not s.alternate
+        return ""
+    if is_kind(s.kind, TmplKindHexLower)
+        return "0x"
+    if is_kind(s.kind, TmplKindHexUpper)
+        return "0X"
+    if is_kind(s.kind, TmplKindOct)
+        return "0o"
+    if is_kind(s.kind, TmplKindBin)
+        return "0b"
+    ""
 
 // ── the device half ──────────────────────────────────────────────────
 //
@@ -288,7 +1327,9 @@ pub fn alternate_prefix(s: TmplSpec) -> Str []
 // a log line losing the end of a number.
 pub @tier(embedded)
 fn field_len(width: Int, content_len: Int) -> Int []
-    todo("template-nv.tmplspec.field_len")
+    if width > content_len
+        return width
+    content_len
 
 // How many fill bytes go BEFORE the content.
 //
@@ -303,12 +1344,26 @@ fn field_len(width: Int, content_len: Int) -> Int []
 // one byte differently from every other implementation.
 pub @tier(embedded)
 fn pad_before(width: Int, content_len: Int, align: Int) -> Int []
-    todo("template-nv.tmplspec.pad_before")
+    let p = width - content_len
+    if p <= 0
+        return 0
+    if align == 0
+        return 0
+    if align == 2
+        return p / 2
+    p
 
 // How many fill bytes go after the content.
 pub @tier(embedded)
 fn pad_after(width: Int, content_len: Int, align: Int) -> Int []
-    todo("template-nv.tmplspec.pad_after")
+    let p = width - content_len
+    if p <= 0
+        return 0
+    if align == 0
+        return p
+    if align == 2
+        return p - p / 2
+    0
 
 // Byte `i` of a padded field, given the content's own bytes.
 //
@@ -320,7 +1375,12 @@ fn pad_after(width: Int, content_len: Int, align: Int) -> Int []
 // device has no closure to pass.
 pub @tier(embedded)
 fn field_byte(i: Int, width: Int, content_len: Int, align: Int, fill: Int) -> Int []
-    todo("template-nv.tmplspec.field_byte")
+    if i < 0 or i >= field_len(width, content_len)
+        return 0 - 1
+    let before = pad_before(width, content_len, align)
+    if i >= before and i < before + content_len
+        return 0 - 1
+    fill
 
 // The index into the content that field byte `i` corresponds to, or
 // `-1` where `i` is padding.
@@ -330,7 +1390,12 @@ fn field_byte(i: Int, width: Int, content_len: Int, align: Int, fill: Int) -> In
 // caller repeats.
 pub @tier(embedded)
 fn content_index(i: Int, width: Int, content_len: Int, align: Int) -> Int []
-    todo("template-nv.tmplspec.content_index")
+    if i < 0 or i >= field_len(width, content_len)
+        return 0 - 1
+    let before = pad_before(width, content_len, align)
+    if i < before or i >= before + content_len
+        return 0 - 1
+    i - before
 
 // The sign byte a number writes, or `-1` for none.
 //
@@ -340,7 +1405,13 @@ fn content_index(i: Int, width: Int, content_len: Int, align: Int) -> Int []
 // nothing, `+` or a space.
 pub @tier(embedded)
 fn sign_byte(is_negative: Bool, sign: Int) -> Int []
-    todo("template-nv.tmplspec.sign_byte")
+    if is_negative
+        return 45
+    if sign == 1
+        return 43
+    if sign == 2
+        return 32
+    0 - 1
 
 // How many bytes the fill character occupies in UTF-8.
 //
@@ -350,4 +1421,12 @@ fn sign_byte(is_negative: Bool, sign: Int) -> Int []
 // that costs before it starts writing.
 pub @tier(embedded)
 fn fill_len(fill: Int) -> Int []
-    todo("template-nv.tmplspec.fill_len")
+    if fill < 0
+        return 1
+    if fill < 128
+        return 1
+    if fill < 2048
+        return 2
+    if fill < 65536
+        return 3
+    4

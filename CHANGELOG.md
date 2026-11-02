@@ -5,6 +5,72 @@ All notable changes to template-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## Unreleased
+
+### Changed
+
+- Internal: ladders rewritten as `match`, ASCII codes written as character literals, errors propagated with `!`, and the field, count and type-letter lookups answer an optional instead of -1. The `-1` that public functions answer for no value is unchanged.
+
+## 0.1.0 — 2026-10-13
+
+The implementation. Every `todo()` under `src/` is a body, every doc
+example compiles under `novo doc`, and `tests/embedded_probe.nv` builds
+the device half for a Cortex-M4. `stability` moves from `draft` to
+`experimental`, and the toolchain floor from `>= 0.8.9` to `>= 0.20.2`
+— the compiler this release was verified against.
+
+### Added
+
+- The bodies of all seven modules: the one specification and its
+  padding arithmetic, the three parsers, the one renderer, the
+  substitution, the value tree, and the refusals with the byte each one
+  is at.
+- `tests/template_nv_edge_tests.nv` — 19 tests over the edges the four
+  suites below leave: which letters each dialect has, what a count from
+  an argument means, where a refusal points, and the round trip a
+  print-and-parse performs.
+- `tests/template_nv_cover_tests.nv` — 29 tests over every conversion
+  of every dialect, every refusal that carries a byte offset, and the
+  device arithmetic the probe otherwise only builds.
+
+### Changed
+
+- **`%#g` of a whole number keeps the point.** `%#g` of `100000.0` is
+  `100000.`, not `100000`: the alternate form's whole content is a
+  point, and a count of zero decimals had been dropping the one case
+  where there is nothing else to keep. gcc and CPython agree, and the
+  value is pinned in the cover suite.
+- **Rust's `{:0$}` is a width from argument zero**, not the zero flag
+  followed by a letter. rustc 1.99.0 renders `{:0$}` of `42` as a
+  42-column field and so does this package; the brace parser's zero
+  flag now asks the same lookahead that separates `{:x}` from a named
+  width.
+- **A C text field is padded on the left, a brace dialect's on the
+  right** — the one default the three dialects do not share. The
+  behaviour was already the reference's; the rule is now stated in the
+  README's list and pinned by the edge suite.
+- The suites' `== false` and `== true` comparisons are written as
+  `not` and as the bare predicate, which is the form `novo lint` asks
+  for. No assertion changed its meaning.
+
+### Known
+
+- **`{d[1]}` on a map is an index, not the key `1`.** Python reads an
+  all-digits subscript as a key; this package reads it as an index and
+  refuses with `TmplIndexOutOfRange` where the map has no such index.
+  The value tree knows which of the two a subscript is, and a key that
+  happens to be spelled `1` is reached as `{d[one]}`.
+- **A boolean is not a number.** C's `printf` takes one as `1`; here
+  `TmplBool` is deliberately outside `tmplval.is_numeric`, so `%d` of
+  one is a refusal rather than a digit.
+- **The C length modifiers are parsed and ignored.** `%lld`, `%zu` and
+  `%Lf` render as `%d` and `%f` do, because this language has one
+  integer width and one float width; `tmplprintf.has_length_modifier`
+  is how a caller asks whether a format string relied on another.
+- **The argument count is checked before a byte is rendered**, and
+  `%n` is refused by name. C does neither, and both are the shape of
+  the bug class this package exists to not have.
+
 ## 0.0.3 — 2026-09-25
 
 The lock names numfmt-nv 0.1.3, whose writers declare their buffer

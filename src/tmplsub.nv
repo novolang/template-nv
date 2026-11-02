@@ -1,7 +1,5 @@
 // tmplsub.nv — `${name}` and `{{name}}`, and nothing else.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE SMALLEST USEFUL TEMPLATE, AND THE REASON IT IS WORTH HAVING.
 // Python's `string.Template` is about eighty lines and it is in the
 // standard library, because the thing people reach a full engine for
@@ -33,6 +31,7 @@
 // would be guessing that its output is a web page. tera-nv, whose
 // output usually IS a web page, escapes by default and says so.
 
+use std.bytes
 use tmplerr
 use tmplval
 
@@ -112,14 +111,255 @@ pub struct TmplTemplate
     pieces: [TmplPiece]
     policy: TmplPolicy
 
+// ── the private half ─────────────────────────────────────────────────
+
+// The written form of a literal sigil: how many bytes of the template
+// it takes, which byte range holds the bytes it stands for, and how
+// many of them there are. A zero `len` is not an escape at all, which
+// is the answer for every position that is ordinary text.
+struct Escaped
+    len: Int
+    start: Int
+    count: Int
+
+// A field's interior: where its name starts and ends, and where the
+// byte after the field's closing delimiter is. `start` of `-1` is not
+// a field at all, which is the answer for every ordinary byte.
+struct Field
+    start: Int
+    end: Int
+    next: Int
+
+@tier(app)
+fn is_letter_byte(c: Int) -> Bool
+    c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_'
+
+@tier(app)
+fn is_ident_byte(c: Int) -> Bool
+    is_letter_byte(c) or c >= '0' and c <= '9'
+
+// Whether every byte of `mark` is at `i` in `source`. Past the end of
+// `source` the bytes read as zero, and no mark byte is ever zero, so a
+// short tail cannot match.
+@tier(app)
+fn marks_at(source: Str, i: Int, mark: Str) -> Bool
+    var k = 0
+    while k < str.len(mark)
+        if str.byte_at_or(source, i + k, 0) != str.byte_at_or(mark, k, 0)
+            return false
+        k = k + 1
+    true
+
+// The bytes that OPEN a field, which is also the bytes that have to be
+// escaped to write one literally.
+@tier(app)
+fn open_mark(syntax: TmplSyntax) -> Str
+    if syntax == TmplSyntaxDollar
+        return "$"
+    if syntax == TmplSyntaxBrace
+        return "{{"
+    "{"
+
+// Whether `mark` is at `i` — and, unlike `marks_at`, never true of an
+// empty mark. The dollar syntax has no closing mark at all, and
+// `marks_at` would find the empty string at every position.
+@tier(app)
+fn is_mark_at(source: Str, i: Int, mark: Str) -> Bool
+    str.len(mark) > 0 and marks_at(source, i, mark)
+
+// The bytes that close one, or `""` for the dollar syntax, whose bare
+// form has nothing to close.
+@tier(app)
+fn close_mark(syntax: TmplSyntax) -> Str
+    if syntax == TmplSyntaxBrace
+        return "}}"
+    if syntax == TmplSyntaxSingleBrace
+        return "}"
+    ""
+
+// `mark` as the escape policy writes it.
+@tier(app)
+fn escape_form(escape: TmplEscape, mark: Str) -> Str
+    if escape == TmplEscapeBackslash
+        return "\\" + mark
+    mark + mark
+
+// The literal a position stands for, or a zero length where it is
+// ordinary text.
+//
+// Under `TmplEscapeNone` nothing is ever an escape, so the doubled
+// forms are not recognised: `$$` is a sigil with nothing after it and
+// `parse` refuses it. That is the policy's whole content — a template
+// that cannot express its own delimiter says so rather than guessing.
+@tier(app)
+fn escape_at(source: Str, i: Int, policy: TmplPolicy) -> Escaped
+    let none = Escaped { len: 0, start: 0, count: 0 }
+    if policy.escape == TmplEscapeNone
+        return none
+    let open = open_mark(policy.syntax)
+    let close = close_mark(policy.syntax)
+    if policy.escape == TmplEscapeBackslash
+        if str.byte_at_or(source, i, 0) != '\\'
+            return none
+        let next = i + 1
+        if is_mark_at(source, next, open)
+            return Escaped { len: 1 + str.len(open), start: next, count: str.len(open) }
+        if is_mark_at(source, next, close)
+            return Escaped { len: 1 + str.len(close), start: next, count: str.len(close) }
+        if str.byte_at_or(source, next, 0) == '\\'
+            return Escaped { len: 2, start: next, count: 1 }
+        return none
+    // A doubled mark is two marks and not one mark followed by anything:
+    // a single `$` is a field opener, and reading it as its own escape
+    // would swallow the byte after it.
+    let open_len = str.len(open)
+    if is_mark_at(source, i, open) and marks_at(source, i + open_len, open)
+        return Escaped { len: 2 * open_len, start: i + open_len, count: open_len }
+    let close_len = str.len(close)
+    if is_mark_at(source, i, close) and marks_at(source, i + close_len, close)
+        return Escaped { len: 2 * close_len, start: i + close_len, count: close_len }
+    none
+
+// The field a position opens, or `None` where it opens none.
+@tier(app)
+fn field_at(source: Str, i: Int, policy: TmplPolicy) -> Result<?Field, tmplerr.TmplError>
+    let n = str.len(source)
+    if policy.syntax == TmplSyntaxDollar
+        if str.byte_at_or(source, i, 0) != '$'
+            return Ok(None)
+        if str.byte_at_or(source, i + 1, 0) == '{'
+            var j = i + 2
+            while j < n and str.byte_at_or(source, j, 0) != '}'
+                j = j + 1
+            if j >= n
+                return Err(TmplUnbalancedBrace(i))
+            return Ok(Some(Field { start: i + 2, end: j, next: j + 1 }))
+        if policy.allow_bare and is_letter_byte(str.byte_at_or(source, i + 1, 0))
+            var j = i + 1
+            while j < n and is_ident_byte(str.byte_at_or(source, j, 0))
+                j = j + 1
+            return Ok(Some(Field { start: i + 1, end: j, next: j }))
+        return Ok(None)
+    if policy.syntax == TmplSyntaxBrace
+        if not marks_at(source, i, "{{")
+            return Ok(None)
+        var j = i + 2
+        var found: ?Int = None
+        while j < n and found == None
+            if marks_at(source, j, "}}")
+                found = Some(j)
+            else
+                j = j + 1
+        let Some(close) = found else
+            return Err(TmplUnbalancedBrace(i))
+        return Ok(Some(Field { start: i + 2, end: close, next: close + 2 }))
+    if str.byte_at_or(source, i, 0) != '{'
+        return Ok(None)
+    var j = i + 1
+    while j < n and str.byte_at_or(source, j, 0) != '}'
+        j = j + 1
+    if j >= n
+        return Err(TmplUnbalancedBrace(i))
+    Ok(Some(Field { start: i + 1, end: j, next: j + 1 }))
+
+// Whether a position is an opener with nothing that can follow it: a
+// `$` that is neither the start of `${` nor of a bare name.
+@tier(app)
+fn is_truncated(source: Str, i: Int, policy: TmplPolicy) -> Bool
+    if policy.syntax != TmplSyntaxDollar
+        return false
+    if str.byte_at_or(source, i, 0) != '$'
+        return false
+    if str.byte_at_or(source, i + 1, 0) == '{'
+        // cov: skip — a `$` before `{` is a field, and `parse` asks for one before it asks here.
+        return false
+    not (policy.allow_bare and is_letter_byte(str.byte_at_or(source, i + 1, 0)))
+
+@tier(app)
+fn is_name_piece(p: TmplPiece) -> Bool
+    match p
+        TmplPieceName(_, _) => true
+        _                   => false
+
+// The name of a name piece. The pieces that are not names never reach
+// this — every caller asks `is_name_piece` first — so the empty answer
+// is never rendered, only held.
+@tier(app)
+fn piece_name(p: TmplPiece) -> Str
+    match p
+        TmplPieceName(name, _) => name
+        // cov: skip — called only where `is_name_piece` has already answered true.
+        _                      => ""
+
+// `names` with one more, where it is not already there.
+@tier(app)
+fn add_unique(names: [Str], name: Str) -> [Str]
+    var i = 0
+    while i < list.len(names)
+        if names[i] == name
+            return names[:]
+        i = i + 1
+    var out = list.clone(names)
+    out = list.push(out, name)
+    out
+
+// The field a name was written as, for the policy that keeps it.
+//
+// Rebuilt from the syntax rather than sliced out of the source,
+// because a piece carries the name and not the span it came from: the
+// braced form is what a second pass reads, and under the brace syntax
+// the whitespace a writer put inside the braces is not kept.
+@tier(app)
+fn field_text(policy: TmplPolicy, name: Str) -> Str
+    if policy.syntax == TmplSyntaxDollar
+        return "\${" + name + "}"
+    if policy.syntax == TmplSyntaxBrace
+        return "{{" + name + "}}"
+    "{" + name + "}"
+
+// What a name renders as, under the missing-key policy.
+@tier(app)
+fn value_text(policy: TmplPolicy, context: tmplval.TmplValue, name: Str,
+              at: Int) -> Result<Str, tmplerr.TmplError>
+    match tmplval.get(context, name)
+        Some(v) => Ok(tmplval.as_text(v))
+        None    =>
+            if policy.missing == TmplMissingEmpty
+                return Ok("")
+            if policy.missing == TmplMissingKeep
+                return Ok(field_text(policy, name))
+            Err(TmplMissingKey(at, name))
+
+// Whether a running total has passed the policy's bound. A bound of
+// zero is no bound at all.
+@tier(app)
+fn over_limit(policy: TmplPolicy, total: Int) -> Bool
+    policy.max_output > 0 and total > policy.max_output
+
+// The bytes one piece contributes.
+@tier(app)
+fn piece_len(t: TmplTemplate, p: TmplPiece,
+             context: tmplval.TmplValue) -> Result<Int, tmplerr.TmplError>
+    match p
+        TmplPieceText(_, len)   => Ok(len)
+        TmplPieceName(name, at) =>
+            let text = value_text(t.policy, context, name, at)!
+            Ok(str.len(text))
+
+// ── the policy and the parse ─────────────────────────────────────────
+
 // `string.Template`'s arrangement: `${name}`, `$name`, `$$` for a
 // literal, and a refusal on a missing key.
-pub fn default_policy() -> TmplPolicy []
-    todo("template-nv.tmplsub.default_policy")
+pub @tier(app)
+fn default_policy() -> TmplPolicy []
+    TmplPolicy { syntax: TmplSyntaxDollar, escape: TmplEscapeDouble,
+                 missing: TmplMissingRefuse, allow_bare: true, max_output: 0 }
 
 // The `{{ name }}` arrangement, with doubled braces for a literal.
-pub fn brace_policy() -> TmplPolicy []
-    todo("template-nv.tmplsub.brace_policy")
+pub @tier(app)
+fn brace_policy() -> TmplPolicy []
+    TmplPolicy { syntax: TmplSyntaxBrace, escape: TmplEscapeDouble,
+                 missing: TmplMissingRefuse, allow_bare: false, max_output: 0 }
 
 // Parse a template under a policy.
 //
@@ -131,51 +371,146 @@ pub fn brace_policy() -> TmplPolicy []
 //         Ok(t)  => println(str.from_int(tmplsub.name_count(t)))
 //         Err(_) => println("not a template")
 // ```
-pub fn parse(source: Str, policy: TmplPolicy) -> Result<TmplTemplate, tmplerr.TmplError> []
-    todo("template-nv.tmplsub.parse")
+pub @tier(app)
+fn parse(source: Str, policy: TmplPolicy) -> Result<TmplTemplate, tmplerr.TmplError> []
+    var pieces: [TmplPiece] = []
+    var i = 0
+    let n = str.len(source)
+    var text_start = 0
+    while i < n
+        let esc = escape_at(source, i, policy)
+        if esc.len > 0
+            if i > text_start
+                pieces = list.push(pieces, TmplPieceText(text_start, i - text_start))
+            pieces = list.push(pieces, TmplPieceText(esc.start, esc.count))
+            i = i + esc.len
+            text_start = i
+        else
+            let opened = field_at(source, i, policy)!
+            if let Some(field) = opened
+                if i > text_start
+                    pieces = list.push(pieces, TmplPieceText(text_start, i - text_start))
+                let raw = str.slice(source, field.start, field.end)
+                let name = if policy.syntax == TmplSyntaxBrace
+                    str.trim(raw)
+                else
+                    raw
+                if not is_valid_name(name)
+                    return Err(TmplBadFieldPath(i))
+                pieces = list.push(pieces, TmplPieceName(name, i))
+                i = field.next
+                text_start = i
+            else if is_truncated(source, i, policy)
+                return Err(TmplTruncatedField(i))
+            else
+                i = i + 1
+    if text_start < n
+        pieces = list.push(pieces, TmplPieceText(text_start, n - text_start))
+    Ok(TmplTemplate { source: source, pieces: pieces, policy: policy })
+
+// ── rendering ────────────────────────────────────────────────────────
 
 // Render a parsed template against a value tree.
-pub fn render(t: TmplTemplate, context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError> []
-    todo("template-nv.tmplsub.render")
+pub @tier(app)
+fn render(t: TmplTemplate, context: tmplval.TmplValue) -> Result<Str, tmplerr.TmplError> []
+    let sb = str.builder_new()
+    var total = 0
+    var i = 0
+    while i < list.len(t.pieces)
+        match t.pieces[i]
+            TmplPieceText(start, len) =>
+                total = total + len
+                if over_limit(t.policy, total)
+                    return Err(TmplBadCount(start, t.policy.max_output))
+                let _ = str.builder_append(sb, str.slice(t.source, start, start + len))
+            TmplPieceName(name, at)   =>
+                let text = value_text(t.policy, context, name, at)!
+                total = total + str.len(text)
+                if over_limit(t.policy, total)
+                    return Err(TmplBadCount(at, t.policy.max_output))
+                let _ = str.builder_append(sb, text)
+        i = i + 1
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    Ok(out)
 
 // Render into a buffer the caller owns, answering the written prefix.
 //
 // The shape a program that renders a thousand messages uses: one
 // buffer, reused. A buffer too short is a short write and not a panic,
 // and `render_len` is how a caller sizes it.
-pub fn render_into(out: [u8], t: TmplTemplate, context: tmplval.TmplValue) -> [u8] []
-    todo("template-nv.tmplsub.render_into")
+pub @tier(app)
+fn render_into(out: [u8], t: TmplTemplate, context: tmplval.TmplValue) -> [u8] []
+    match render(t, context)
+        Err(_)   => []
+        Ok(text) =>
+            let raw = bytes.from_str(text)
+            let room = list.len(out)
+            if bytes.len(raw) <= room
+                return bytes.to_byte_list(raw)
+            bytes.to_byte_list(bytes.slice(raw, 0, room))
 
 // How many bytes a render will produce, without producing them.
-pub fn render_len(t: TmplTemplate, context: tmplval.TmplValue) -> Int []
-    todo("template-nv.tmplsub.render_len")
+pub @tier(app)
+fn render_len(t: TmplTemplate, context: tmplval.TmplValue) -> Int []
+    var total = 0
+    var i = 0
+    while i < list.len(t.pieces)
+        match piece_len(t, t.pieces[i], context)
+            Ok(len) =>
+                total = total + len
+            Err(_)  =>
+                return 0 - 1
+        if over_limit(t.policy, total)
+            return 0 - 1
+        i = i + 1
+    total
 
 // Parse and render in one call.
 //
 // The convenience nine callers in ten want, and the one to avoid in a
 // loop: a template rendered more than once should be parsed once.
-pub fn substitute(source: Str, context: tmplval.TmplValue,
-                  policy: TmplPolicy) -> Result<Str, tmplerr.TmplError> []
-    todo("template-nv.tmplsub.substitute")
+pub @tier(app)
+fn substitute(source: Str, context: tmplval.TmplValue,
+              policy: TmplPolicy) -> Result<Str, tmplerr.TmplError> []
+    let t = parse(source, policy)!
+    render(t, context)
 
 // Every name the template mentions, in the order it mentions them,
 // with duplicates kept.
 //
 // What a tool lists to tell somebody which values a template needs
 // before they run it.
-pub fn names(t: TmplTemplate) -> [Str] []
-    todo("template-nv.tmplsub.names")
+pub @tier(app)
+fn names(t: TmplTemplate) -> [Str] []
+    var out: [Str] = []
+    for i in 0..list.len(t.pieces)
+        if is_name_piece(t.pieces[i])
+            out = list.push(out, piece_name(t.pieces[i]))
+    out
 
 // How many name fields the template has.
-pub fn name_count(t: TmplTemplate) -> Int []
-    todo("template-nv.tmplsub.name_count")
+pub @tier(app)
+fn name_count(t: TmplTemplate) -> Int []
+    var n = 0
+    for i in 0..list.len(t.pieces)
+        if is_name_piece(t.pieces[i])
+            n = n + 1
+    n
 
 // The names the template mentions that the context does not have.
 //
 // The check a caller runs BEFORE rendering, so a report that would
 // fail at the last field fails before the first one is written.
-pub fn missing_names(t: TmplTemplate, context: tmplval.TmplValue) -> [Str] []
-    todo("template-nv.tmplsub.missing_names")
+pub @tier(app)
+fn missing_names(t: TmplTemplate, context: tmplval.TmplValue) -> [Str] []
+    var out: [Str] = []
+    for i in 0..list.len(t.pieces)
+        if is_name_piece(t.pieces[i])
+            let name = piece_name(t.pieces[i])
+            if tmplval.get(context, name) == None
+                out = add_unique(out, name)
+    out
 
 // Whether a name is one this syntax can express.
 //
@@ -184,8 +519,19 @@ pub fn missing_names(t: TmplTemplate, context: tmplval.TmplValue) -> [Str] []
 // refused rather than walked, because a substitution language that
 // walked paths would be halfway to an expression language, and the
 // package that walks paths is `tmplpy`.
-pub fn is_valid_name(name: Str) -> Bool []
-    todo("template-nv.tmplsub.is_valid_name")
+pub @tier(app)
+fn is_valid_name(name: Str) -> Bool []
+    let n = str.len(name)
+    if n == 0
+        return false
+    if not is_letter_byte(str.byte_at_or(name, 0, 0))
+        return false
+    var i = 1
+    while i < n
+        if not is_ident_byte(str.byte_at_or(name, i, 0))
+            return false
+        i = i + 1
+    true
 
 // Write a literal string so that rendering it back produces itself.
 //
@@ -193,5 +539,27 @@ pub fn is_valid_name(name: Str) -> Bool []
 // out of text it did not write. Without it, a program that puts a
 // user's message into a template it then renders has created an
 // injection where a `${` in the message reaches the context.
-pub fn escape_literal(text: Str, policy: TmplPolicy) -> Str []
-    todo("template-nv.tmplsub.escape_literal")
+pub @tier(app)
+fn escape_literal(text: Str, policy: TmplPolicy) -> Str []
+    if policy.escape == TmplEscapeNone
+        return text
+    let open = open_mark(policy.syntax)
+    let close = close_mark(policy.syntax)
+    let sb = str.builder_new()
+    var i = 0
+    while i < str.len(text)
+        if is_mark_at(text, i, open)
+            let _ = str.builder_append(sb, escape_form(policy.escape, open))
+            i = i + str.len(open)
+        elif is_mark_at(text, i, close)
+            let _ = str.builder_append(sb, escape_form(policy.escape, close))
+            i = i + str.len(close)
+        elif policy.escape == TmplEscapeBackslash and str.byte_at_or(text, i, 0) == '\\'
+            let _ = str.builder_append(sb, "\\\\")
+            i = i + 1
+        else
+            let _ = str.builder_append_char(sb, str.byte_at_or(text, i, 0))
+            i = i + 1
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out

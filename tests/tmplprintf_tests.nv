@@ -1,10 +1,6 @@
 // tmplprintf_tests.nv — C's printf, and the two bug classes this port
 // does not have.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: template-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE VECTORS ARE GLIBC'S OUTPUT. Every expected string below is what
 // `printf(3)` produces for the same format and value on a glibc
 // system, which is the oracle this dialect is ported against. The
@@ -79,7 +75,7 @@ fn test_the_argument_count_is_checked_before_a_byte_is_written() [io]
                     test.assert(wanted == 2)
                     test.assert(given == 1)
                 _                                  => test.assert(false)
-            test.assert(tmplerr.is_format_fault(e) == false)
+            test.assert(not tmplerr.is_format_fault(e))
 
     test.case("and so does an argument nothing used")
     match tmplprintf.format("%d", [TmplInt(1), TmplInt(2)])
@@ -113,9 +109,9 @@ fn test_the_write_back_conversion_is_refused_by_name() [io]
                 _                        => test.assert(false)
 
     test.case("and a format string from outside is checked before it is parsed")
-    test.assert(tmplprintf.is_safe_external("%d items") == true)
-    test.assert(tmplprintf.is_safe_external("%n") == false)
-    test.assert(tmplprintf.is_safe_external("%999999999d") == false)
+    test.assert(tmplprintf.is_safe_external("%d items"))
+    test.assert(not tmplprintf.is_safe_external("%n"))
+    test.assert(not tmplprintf.is_safe_external("%999999999d"))
 
 @test
 fn test_the_length_modifiers_are_parsed_and_ignored() [io]
@@ -130,7 +126,7 @@ fn test_the_length_modifiers_are_parsed_and_ignored() [io]
         Err(_) => test.assert(false)
         Ok(f)  =>
             test.assert(tmplprintf.has_length_modifier(f, 0))
-            test.assert(tmplprintf.has_length_modifier(f, 1) == false)
+            test.assert(not tmplprintf.has_length_modifier(f, 1))
 
 @test
 fn test_a_format_string_can_be_inspected_without_rendering_it() [io]

@@ -1,7 +1,5 @@
 // tmplval.nv — the values a template is rendered against.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // ONE VALUE TYPE FOR ALL THREE DIALECTS, for the same reason there is
 // one spec type: `printf("%d", 42)`, `"{}".format(42)` and
 // `format!("{}", 42)` differ in how the 42 is NAMED, not in what it
@@ -78,6 +76,114 @@ pub enum TmplSource
     // `{name}`.
     TmplSourceName(name: Str)
 
+// ── the private half ─────────────────────────────────────────────────
+//
+// Above every public function because a private helper between a doc
+// block and its declaration detaches the doc.
+
+// `s` with its quote and backslash bytes written as escapes, so a log
+// line shows where a value begins and ends.
+@tier(app)
+fn quote(s: Str) -> Str
+    let sb = str.builder_new()
+    str.builder_append(sb, "\"")
+    var i = 0
+    while i < str.len(s)
+        let b = str.byte_at_or(s, i, 0)
+        match b
+            34 =>
+                let _ = str.builder_append(sb, "\\\"")
+            92 =>
+                let _ = str.builder_append(sb, "\\\\")
+            10 =>
+                let _ = str.builder_append(sb, "\\n")
+            9  =>
+                let _ = str.builder_append(sb, "\\t")
+            13 =>
+                let _ = str.builder_append(sb, "\\r")
+            _  => str.builder_append_char(sb, b)
+        i = i + 1
+    str.builder_append(sb, "\"")
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// One element of a bracketed rendering, under whichever of the two
+// conversions the container is being rendered with.
+@tier(app)
+fn element_text(item: TmplValue, debug: Bool) -> Str
+    if debug
+        as_debug(item)
+    else
+        as_text(item)
+
+// `[a, b, c]`. A diagnostic form rather than a document, which is why
+// nothing here tries to quote a string the way a serialiser would.
+@tier(app)
+fn bracket_list(items: [TmplValue], debug: Bool) -> Str
+    let sb = str.builder_new()
+    str.builder_append(sb, "[")
+    for i in 0..list.len(items)
+        if i > 0
+            str.builder_append(sb, ", ")
+        str.builder_append(sb, element_text(items[i], debug))
+    str.builder_append(sb, "]")
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// `{k: v, k: v}`.
+@tier(app)
+fn bracket_map(entries: [TmplPair], debug: Bool) -> Str
+    let sb = str.builder_new()
+    str.builder_append(sb, "{")
+    for i in 0..list.len(entries)
+        if i > 0
+            str.builder_append(sb, ", ")
+        let e = entries[i]
+        str.builder_append(sb, e.key)
+        str.builder_append(sb, ": ")
+        str.builder_append(sb, element_text(e.value, debug))
+    str.builder_append(sb, "}")
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    out
+
+// The element at an index, under the name `walk` can call without
+// colliding with its own `at` parameter.
+@tier(app)
+fn element(v: TmplValue, index: Int) -> ?TmplValue
+    if index < 0
+        return None
+    match v
+        TmplList(items) =>
+            if index < list.len(items)
+                Some(items[index])
+            else
+                None
+        _               => None
+
+// `entries` with one pair added, replacing the value of a key already
+// there and keeping that key's position.
+@tier(app)
+fn put_pair(entries: [TmplPair], e: TmplPair) -> [TmplPair]
+    var out: [TmplPair] = []
+    var replaced = false
+    for i in 0..list.len(entries)
+        let cur = entries[i]
+        if cur.key == e.key
+            out = list.push(out, e)
+            replaced = true
+        else
+            out = list.push(out, cur)
+    if replaced
+        out
+    else
+        out = list.push(out, e)
+        out
+
+// ── walking and reading ──────────────────────────────────────────────
+
 // Walk a path from a value, or say which step failed.
 //
 // ```novo
@@ -89,28 +195,78 @@ pub enum TmplSource
 //         Ok(found) => println(tmplval.as_text(found))
 //         Err(_)    => println("no such field")
 // ```
-pub fn walk(root: TmplValue, path: [TmplStep], at: Int) -> Result<TmplValue, tmplerr.TmplError> []
-    todo("template-nv.tmplval.walk")
+pub @tier(app)
+fn walk(root: TmplValue, path: [TmplStep], at: Int) -> Result<TmplValue, tmplerr.TmplError> []
+    var current = root
+    var i = 0
+    while i < list.len(path)
+        match path[i]
+            TmplStepAttr(name)   =>
+                match get(current, name)
+                    Some(v) =>
+                        current = v
+                    None    =>
+                        return Err(TmplMissingKey(at, name))
+            TmplStepIndex(index) =>
+                match element(current, index)
+                    Some(v) =>
+                        current = v
+                    None    =>
+                        return Err(TmplIndexOutOfRange(at, index, len(current)))
+            TmplStepKey(key)     =>
+                match get(current, key)
+                    Some(v) =>
+                        current = v
+                    None    =>
+                        return Err(TmplMissingKey(at, key))
+        i = i + 1
+    Ok(current)
 
 // Look one key up in a map, or `?`.
-pub fn get(v: TmplValue, key: Str) -> ?TmplValue []
-    todo("template-nv.tmplval.get")
+pub @tier(app)
+fn get(v: TmplValue, key: Str) -> ?TmplValue []
+    match v
+        TmplMap(entries) =>
+            var found: ?TmplValue = None
+            var i = 0
+            var done = false
+            while i < list.len(entries) and not done
+                let e = entries[i]
+                if e.key == key
+                    found = Some(e.value)
+                    done = true
+                i = i + 1
+            found
+        _                => None
 
 // Index one element of a list, or `?`.
-pub fn at(v: TmplValue, index: Int) -> ?TmplValue []
-    todo("template-nv.tmplval.at")
+pub @tier(app)
+fn at(v: TmplValue, index: Int) -> ?TmplValue []
+    element(v, index)
 
 // How many elements a list or map has; `0` for everything else.
-pub fn len(v: TmplValue) -> Int []
-    todo("template-nv.tmplval.len")
+pub @tier(app)
+fn len(v: TmplValue) -> Int []
+    match v
+        TmplList(items)  => list.len(items)
+        TmplMap(entries) => list.len(entries)
+        _                => 0
 
 // The kind's name, for a refusal's message: `"int"`, `"str"`,
 // `"list"`.
 //
 // A string rather than an enum, because the only thing done with it is
 // printing, and `TmplWrongValueKind` carries two of them.
-pub fn kind_name(v: TmplValue) -> Str []
-    todo("template-nv.tmplval.kind_name")
+pub @tier(app)
+fn kind_name(v: TmplValue) -> Str []
+    match v
+        TmplNone     => "none"
+        TmplBool(_)  => "bool"
+        TmplInt(_)   => "int"
+        TmplFloat(_) => "float"
+        TmplStr(_)   => "str"
+        TmplList(_)  => "list"
+        TmplMap(_)   => "map"
 
 // Whether the value is a number a numeric conversion may be applied
 // to.
@@ -119,8 +275,12 @@ pub fn kind_name(v: TmplValue) -> Str []
 // an integer and print 1; a template that did so would render a
 // checkbox as a digit, and the refusal is more useful than the
 // coercion.
-pub fn is_numeric(v: TmplValue) -> Bool []
-    todo("template-nv.tmplval.is_numeric")
+pub @tier(app)
+fn is_numeric(v: TmplValue) -> Bool []
+    match v
+        TmplInt(_)   => true
+        TmplFloat(_) => true
+        _            => false
 
 // The value as text under the default conversion, with no spec
 // applied.
@@ -129,21 +289,46 @@ pub fn is_numeric(v: TmplValue) -> Bool []
 // bool is `"true"` or `"false"`, `TmplNone` is `""`, and a list or a
 // map is a bracketed form meant for a person reading a diagnostic
 // rather than for a document.
-pub fn as_text(v: TmplValue) -> Str []
-    todo("template-nv.tmplval.as_text")
+pub @tier(app)
+fn as_text(v: TmplValue) -> Str []
+    match v
+        TmplNone         => ""
+        TmplBool(b)      => if b
+            "true"
+        else
+            "false"
+        TmplInt(n)       => str.from_int(n)
+        TmplFloat(x)     => str.from_float(x)
+        TmplStr(s)       => s
+        TmplList(items)  => bracket_list(items, false)
+        TmplMap(entries) => bracket_map(entries, false)
 
 // The value as text under the debug conversion — `!r` and `{:?}`.
 //
 // Strings come back quoted with their escapes written, which is the
 // whole difference and the reason the conversion exists: `""` and
 // `" "` are indistinguishable in a log line otherwise.
-pub fn as_debug(v: TmplValue) -> Str []
-    todo("template-nv.tmplval.as_debug")
+pub @tier(app)
+fn as_debug(v: TmplValue) -> Str []
+    match v
+        TmplNone         => "none"
+        TmplBool(b)      => if b
+            "true"
+        else
+            "false"
+        TmplInt(n)       => str.from_int(n)
+        TmplFloat(x)     => str.from_float(x)
+        TmplStr(s)       => quote(s)
+        TmplList(items)  => bracket_list(items, true)
+        TmplMap(entries) => bracket_map(entries, true)
 
 // The value as an integer, or a refusal naming the kind it actually
 // was.
-pub fn as_int(v: TmplValue, at: Int) -> Result<Int, tmplerr.TmplError> []
-    todo("template-nv.tmplval.as_int")
+pub @tier(app)
+fn as_int(v: TmplValue, at: Int) -> Result<Int, tmplerr.TmplError> []
+    match v
+        TmplInt(n) => Ok(n)
+        _          => Err(TmplWrongValueKind(at, "int", kind_name(v)))
 
 // The value as a float, or a refusal.
 //
@@ -152,8 +337,12 @@ pub fn as_int(v: TmplValue, at: Int) -> Result<Int, tmplerr.TmplError> []
 // one will print a number that is not the one that went in — which is
 // IEEE-754 and not this package, and is why `as_int` exists beside
 // this.
-pub fn as_float(v: TmplValue, at: Int) -> Result<Float, tmplerr.TmplError> []
-    todo("template-nv.tmplval.as_float")
+pub @tier(app)
+fn as_float(v: TmplValue, at: Int) -> Result<Float, tmplerr.TmplError> []
+    match v
+        TmplFloat(x) => Ok(x)
+        TmplInt(n)   => Ok(n as Float)
+        _            => Err(TmplWrongValueKind(at, "float", kind_name(v)))
 
 // ── building a tree ──────────────────────────────────────────────────
 //
@@ -162,27 +351,41 @@ pub fn as_float(v: TmplValue, at: Int) -> Result<Float, tmplerr.TmplError> []
 // is the line they write.
 
 // One map entry.
-pub fn pair(key: Str, value: TmplValue) -> TmplPair []
-    todo("template-nv.tmplval.pair")
+pub @tier(app)
+fn pair(key: Str, value: TmplValue) -> TmplPair []
+    TmplPair { key: key, value: value }
 
 // A map from its entries. Later entries win over earlier ones with the
 // same key, which is what makes a caller's own default layer work.
-pub fn map_of(entries: [TmplPair]) -> TmplValue []
-    todo("template-nv.tmplval.map_of")
+pub @tier(app)
+fn map_of(entries: [TmplPair]) -> TmplValue []
+    var out: [TmplPair] = []
+    for i in 0..list.len(entries)
+        out = put_pair(out, entries[i])
+    TmplMap(out)
 
 // A list from its items.
-pub fn list_of(items: [TmplValue]) -> TmplValue []
-    todo("template-nv.tmplval.list_of")
+pub @tier(app)
+fn list_of(items: [TmplValue]) -> TmplValue []
+    TmplList(items)
 
 // A map with one entry added or replaced.
 //
 // The incremental form, for a caller assembling a context in a loop.
-pub fn with(v: TmplValue, key: Str, value: TmplValue) -> TmplValue []
-    todo("template-nv.tmplval.with")
+pub @tier(app)
+fn with(v: TmplValue, key: Str, value: TmplValue) -> TmplValue []
+    let e = TmplPair { key: key, value: value }
+    match v
+        TmplMap(entries) => TmplMap(put_pair(entries, e))
+        _                => TmplMap([e])
 
 // The keys a map has, in the order they were built.
 //
 // What a caller lists to report "this template names `total` and your
 // context has `totals`", which is the refusal people actually hit.
-pub fn keys(v: TmplValue) -> [Str] []
-    todo("template-nv.tmplval.keys")
+pub @tier(app)
+fn keys(v: TmplValue) -> [Str] []
+    match v
+        TmplMap(entries) =>
+            list.map(list.range(0, list.len(entries)), i => entries[i].key)
+        _                => []

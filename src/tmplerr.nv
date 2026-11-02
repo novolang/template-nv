@@ -1,7 +1,5 @@
 // tmplerr.nv — what a bad format string is, and where.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A FORMAT STRING IS DATA IN THE PROGRAM, USUALLY. `"%-10s %8.3f\n"`
 // is a literal somebody wrote, and a refusal that says "bad format"
 // sends them to read it character by character. Every variant here
@@ -86,13 +84,86 @@ pub enum TmplError
 //     println(TmplTooFewArguments(2, 1).message())
 // ```
 impl Error for TmplError
+    // One line, naming the byte the refusal is at where it has one.
+    //
+    // The byte is printed as a decimal offset into the format string
+    // the caller wrote, so a message can be read beside the string
+    // itself. The refusals about the call rather than the string
+    // carry their numbers instead.
+    @tier(app)
     fn message(self) -> Str
-        todo("template-nv.TmplError.message")
+        match self
+            TmplTruncatedField(at)                 =>
+                "the field at byte " + str.from_int(at) + " has nothing after its sigil"
+            TmplUnbalancedBrace(at)                =>
+                "the brace at byte " + str.from_int(at) + " is never closed"
+            TmplUnknownConversion(at, c)           =>
+                "the conversion at byte " + str.from_int(at) + " is '"
+                    + str.from_char(c) + "', which this dialect does not have"
+            TmplBadFlag(at, flag)                  =>
+                // A spec that was parsed knows where its bytes were. A
+                // spec that was BUILT — the one `check_for` is asked
+                // about, on the way into a translation — was never in a
+                // template, and `-1` is the position that says so rather
+                // than pointing at a byte of somebody else's text.
+                if at < 0
+                    "the flag '" + str.from_char(flag)
+                        + "' cannot be written in this dialect"
+                else
+                    "the flag at byte " + str.from_int(at) + " is '"
+                        + str.from_char(flag)
+                        + "', which this dialect cannot spell here"
+            TmplBadCount(at, limit)                =>
+                "the count at byte " + str.from_int(at) + " is past the limit of "
+                    + str.from_int(limit)
+            TmplMissingArgument(at, index)         =>
+                "the field at byte " + str.from_int(at) + " names argument "
+                    + str.from_int(index) + ", which the call did not give"
+            TmplMissingKey(at, key)                =>
+                "the field at byte " + str.from_int(at) + " names the key \""
+                    + key + "\", which the context does not have"
+            TmplIndexOutOfRange(at, index, length) =>
+                "the field at byte " + str.from_int(at) + " indexes "
+                    + str.from_int(index) + " into a list of "
+                    + str.from_int(length) + " elements"
+            TmplTooFewArguments(wanted, given)     =>
+                "the format wants " + str.from_int(wanted)
+                    + " arguments and the call gave " + str.from_int(given)
+            TmplUnusedArguments(wanted, given)     =>
+                "the format consumes " + str.from_int(wanted)
+                    + " arguments and the call gave " + str.from_int(given)
+            TmplWrongValueKind(at, wanted, found)  =>
+                "the conversion at byte " + str.from_int(at) + " wants a "
+                    + wanted + " and the value is a " + found
+            TmplBadFieldPath(at)                   =>
+                "the field path at byte " + str.from_int(at) + " is not a name"
+            TmplWriteBackRefused(at)               =>
+                "the conversion at byte " + str.from_int(at)
+                    + " is %n, which writes back through a pointer"
+            TmplNestingTooDeep(at, limit)          =>
+                "the field at byte " + str.from_int(at)
+                    + " nests a replacement field more than "
+                    + str.from_int(limit) + " deep"
 
 // The byte offset into the format string the refusal is at, or `-1`
 // for the refusals that are about the call rather than the string.
-pub fn offset_of(e: TmplError) -> Int []
-    todo("template-nv.tmplerr.offset_of")
+pub @tier(app)
+fn offset_of(e: TmplError) -> Int []
+    match e
+        TmplTruncatedField(at)        => at
+        TmplUnbalancedBrace(at)       => at
+        TmplUnknownConversion(at, _)  => at
+        TmplBadFlag(at, _)            => at
+        TmplBadCount(at, _)           => at
+        TmplMissingArgument(at, _)    => at
+        TmplMissingKey(at, _)         => at
+        TmplIndexOutOfRange(at, _, _) => at
+        TmplTooFewArguments(_, _)     => 0 - 1
+        TmplUnusedArguments(_, _)     => 0 - 1
+        TmplWrongValueKind(at, _, _)  => at
+        TmplBadFieldPath(at)          => at
+        TmplWriteBackRefused(at)      => at
+        TmplNestingTooDeep(at, _)     => at
 
 // Whether the refusal is about the format string or about the
 // arguments handed to it.
@@ -100,13 +171,38 @@ pub fn offset_of(e: TmplError) -> Int []
 // The distinction a caller acts on: a bad string is a bug in the
 // program or in its configuration, and a bad argument list is a bug at
 // the call site. `true` for the string.
-pub fn is_format_fault(e: TmplError) -> Bool []
-    todo("template-nv.tmplerr.is_format_fault")
+pub @tier(app)
+fn is_format_fault(e: TmplError) -> Bool []
+    match e
+        TmplTruncatedField(_)        => true
+        TmplUnbalancedBrace(_)       => true
+        TmplUnknownConversion(_, _)  => true
+        TmplBadFlag(_, _)            => true
+        TmplBadCount(_, _)           => true
+        TmplMissingArgument(_, _)    => false
+        TmplMissingKey(_, _)         => false
+        TmplIndexOutOfRange(_, _, _) => false
+        TmplTooFewArguments(_, _)    => false
+        TmplUnusedArguments(_, _)    => false
+        TmplWrongValueKind(_, _, _)  => false
+        TmplBadFieldPath(_)          => true
+        TmplWriteBackRefused(_)      => true
+        TmplNestingTooDeep(_, _)     => true
 
 // A caret line that underlines the offending byte, for printing under
 // the format string itself.
 //
 // Answers `""` where the refusal has no position. The format string is
-// passed in because this module does not keep one.
-pub fn underline(e: TmplError, format: Str) -> Str []
-    todo("template-nv.tmplerr.underline")
+// passed in because this module does not keep one, and an offset at or
+// past its end points at its last byte rather than past the line the
+// caret is printed under.
+pub @tier(app)
+fn underline(e: TmplError, format: Str) -> Str []
+    let at = offset_of(e)
+    let n = str.len(format)
+    if at < 0 or n == 0
+        return ""
+    if at >= n
+        str.repeat(" ", n - 1) + "^"
+    else
+        str.repeat(" ", at) + "^"

@@ -14,12 +14,6 @@ and Rust's
 [`std::fmt`](https://doc.rust-lang.org/std/fmt/). It is built on
 [numfmt-nv](https://novo-lang.org/packages/numfmt-nv).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What it is
 
 **Substitution** is the smaller half. A template is text with `${name}`
@@ -88,10 +82,9 @@ fn main() [io]
         Ok(line) => println(line)
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: template-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The tests are the
+specification: the expected strings are what glibc's `printf(3)`,
+CPython's `str.format` and Rust's `std::fmt` produce for the same input.
 
 ## What the package contains
 
@@ -165,23 +158,28 @@ outside** before it is even parsed.
    rule and Rust's, and a caller that split it the other way would
    centre a column one byte differently from every other
    implementation.
-10. **Substitution does not rescan its own output.** A value containing
+10. **A C text field is padded on the left; a brace dialect's is padded
+    on the right.** `%8s` of `ada` is `     ada`, and `{:8}` of it is
+    `ada     `. It is the one default the three dialects do not share,
+    so `tmplrust.translate` writes the `>` a Python or Rust reader
+    needs when it carries `%8s` across.
+11. **Substitution does not rescan its own output.** A value containing
     `${x}` is inserted verbatim and is not looked up again, so a
     user-supplied value cannot reach into the context.
-11. **A missing name is refused by default.** `TmplMissingRefuse` is
+12. **A missing name is refused by default.** `TmplMissingRefuse` is
     the default policy, because a template with a typo in a name
     otherwise renders a hole nobody sees.
     `tmplsub.missing_names` lists them for a caller that would rather
     check first.
-12. **There is no automatic escaping of values.** `TmplEscape` is about
+13. **There is no automatic escaping of values.** `TmplEscape` is about
     the template's own syntax, which is how to write a literal `$`, and
     not about where the output is going. A caller rendering into HTML
     escapes the value itself with
     [html-nv](https://novo-lang.org/packages/html-nv).
-13. **Python's unquoted subscript is a string key unless every
+14. **Python's unquoted subscript is a string key unless every
     character is a digit.** `{d[1]}` is index 1 and `{d[one]}` is the
     key `one`. The mini-language has no quoting at all.
-14. **`tmplval` trees are built by hand, one line per field.** The
+15. **`tmplval` trees are built by hand, one line per field.** The
     language has no reflection. `tmplval.map_of`, `pair`, `list_of` and
     `with` are the constructors.
 
@@ -220,11 +218,10 @@ a reader who knows one knows the other.
 build lists of pieces and return a `Str`, and a device that needs them
 needs a heap.
 
-**What the probe proves today is narrower than what it will prove.**
-Every body under `src/` is a `todo()`, so what links is the signatures
-and the types. There is no padding arithmetic in the binary yet, so the
-probe does not show the renderer is allocation-free. It shows that
-nothing in the shape of the surface needs an allocator or a host.
+The probe runs the padding arithmetic itself, so what it shows is not
+only that the surface links: it checks the field length, the pad split
+and the byte at a given index against the same values the host renderer
+produces.
 
 The device functions take an `Int` where the host ones take an enum,
 because that is the spelling a value-tier caller can use. Alignment is
@@ -288,6 +285,8 @@ novo test tests/tmplspec_tests.nv     # 7 tests: the one spec and the padding ru
 novo test tests/tmplsub_tests.nv      # 7 tests: substitution and the missing-name policy
 novo test tests/tmplprintf_tests.nv   # 8 tests: the C dialect and its refusals
 novo test tests/tmplfield_tests.nv    # 9 tests: the Python and Rust field syntax
+novo test tests/template_nv_edge_tests.nv   # 19 tests: the edges the shipped suites leave
+novo test tests/template_nv_cover_tests.nv  # 29 tests: every conversion and the device half
 ```
 
 The suite asserts that the three dialects parse to the same
@@ -299,43 +298,17 @@ truncates a string, that a centred field puts the odd byte on the
 right, and that a substituted value containing template syntax is not
 rescanned.
 
+The two `template_nv_*` suites are the package's own rather than the
+release's. The edge suite pins what the four shipped ones leave: which
+letters each dialect has, what a count from an argument means, where a
+refusal points, and what the device half answers. The cover suite walks
+every conversion of every dialect and every refusal that carries a byte
+offset, which is what lets every line under `src/` be either exercised
+or marked with the reason it cannot be.
+
 `tests/embedded_probe.nv` is not a test suite. It is the program that
 shows the `@tier(embedded)` functions build for a microcontroller with
 no heap allocator, built for a Cortex-M4.
-
-The tests compile today and fail at run, each on the
-`not implemented: template-nv.<module>.<fn>` panic that is its body.
-That is the expected state of an interface release. They turn green one
-at a time as bodies land.
-
-## Implementation status
-
-Nothing is implemented. The table lists the surface an implementation
-has to fill.
-
-| Item | Implemented |
-| --- | --- |
-| `tmplerr.offset_of`, `.is_format_fault`, `.underline`, `TmplError.message` | no |
-| `tmplval.walk`, `.get`, `.at`, `.len`, `.keys` | no |
-| `tmplval.kind_name`, `.is_numeric`, `.as_text`, `.as_debug`, `.as_int`, `.as_float` | no |
-| `tmplval.pair`, `.map_of`, `.list_of`, `.with` | no |
-| `tmplspec.default_spec`, `.parse_spec`, `.format_spec`, `.check_for`, `.resolve` | no |
-| `tmplspec.count_arity`, `.width_of`, `.precision_of`, `.effective_align` | no |
-| `tmplspec.is_numeric`, `.radix_of`, `.alternate_prefix` | no |
-| `tmplspec.field_len`, `.pad_before`, `.pad_after`, `.field_byte`, `.content_index` | no |
-| `tmplspec.sign_byte`, `.fill_len` | no |
-| `tmplsub.default_policy`, `.brace_policy`, `.is_valid_name`, `.escape_literal` | no |
-| `tmplsub.parse`, `.render`, `.render_into`, `.render_len`, `.substitute` | no |
-| `tmplsub.names`, `.name_count`, `.missing_names` | no |
-| `tmplprintf.parse`, `.render`, `.render_into`, `.render_len`, `.format` | no |
-| `tmplprintf.arity_of`, `.argument_kinds`, `.is_safe_external`, `.has_length_modifier` | no |
-| `tmplprintf.int_len`, `.int_byte`, `.str_field_len`, `.str_field_index` | no |
-| `tmplpy.parse`, `.render`, `.render_into`, `.render_len`, `.format` | no |
-| `tmplpy.parse_field`, `.parse_path`, `.format_field`, `.convert`, `.escape_literal` | no |
-| `tmplpy.field_count`, `.names_of`, `.uses_automatic_numbering` | no |
-| `tmplrust.parse`, `.render`, `.render_into`, `.render_len`, `.format` | no |
-| `tmplrust.field_count`, `.names_of`, `.escape_literal`, `.specs_of` | no |
-| `tmplrust.translate`, `.is_translatable` | no |
 
 ## Licence
 

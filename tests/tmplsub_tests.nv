@@ -1,10 +1,6 @@
 // tmplsub_tests.nv — `${name}`, and the four things it deliberately
 // will not do.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: template-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE OMISSIONS ARE THE SUITE. A substitution language that works is
 // twenty lines; what makes this one worth publishing is that it does
 // not rescan its own output, does not walk paths, does not escape for
@@ -121,9 +117,9 @@ fn test_a_name_is_an_identifier_and_never_a_path() [io]
     test.assert(tmplsub.is_valid_name("a1"))
 
     test.case("and these are not")
-    test.assert(tmplsub.is_valid_name("a.b") == false)
-    test.assert(tmplsub.is_valid_name("1a") == false)
-    test.assert(tmplsub.is_valid_name("") == false)
+    test.assert(not tmplsub.is_valid_name("a.b"))
+    test.assert(not tmplsub.is_valid_name("1a"))
+    test.assert(not tmplsub.is_valid_name(""))
 
     test.case("so a dotted field is refused rather than walked")
     match tmplsub.parse("\${a.b}", tmplsub.default_policy())

@@ -1,10 +1,6 @@
 // tmplspec_tests.nv — one spec, three spellings, and the padding
 // arithmetic under all of them.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: template-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE SUITE IS THE CLAIM. This package's argument is that
 // `%-08.3f`, `{:<08.3f}` and `{:<08.3}` are one decision written three
 // ways, and the first test is that claim as an assertion: parse each
@@ -75,8 +71,8 @@ fn test_the_default_spec_is_the_one_no_spec_means() [io]
     test.assert(d.fill == 32)
     test.assert(tmplspec.width_of(d) == 0 - 1)
     test.assert(tmplspec.precision_of(d) == 0 - 1)
-    test.assert(d.alternate == false)
-    test.assert(d.zero_pad == false)
+    test.assert(not d.alternate)
+    test.assert(not d.zero_pad)
     test.assert(tmplspec.count_arity(d) == 0)
 
     test.case("and its alignment is the value's own default")
@@ -123,7 +119,7 @@ fn test_the_conversion_decides_the_alignment_and_the_radix() [io]
     test.case("numbers are right-aligned by default and strings are not")
     test.assert(tmplspec.is_numeric(TmplKindDec))
     test.assert(tmplspec.is_numeric(TmplKindFixed))
-    test.assert(tmplspec.is_numeric(TmplKindStr) == false)
+    test.assert(not tmplspec.is_numeric(TmplKindStr))
     match tmplspec.parse_spec("10d", TmplDialectPrintf, 0)
         Ok(s)  =>
             match tmplspec.effective_align(s)
@@ -172,7 +168,7 @@ fn test_every_refusal_points_into_the_string_a_person_wrote() [io]
         Err(e) => test.assert(tmplerr.underline(e, "%q") != "")
 
     test.case("an argument fault is not a format fault")
-    test.assert(tmplerr.is_format_fault(TmplTooFewArguments(2, 1)) == false)
+    test.assert(not tmplerr.is_format_fault(TmplTooFewArguments(2, 1)))
     test.assert(tmplerr.offset_of(TmplTooFewArguments(2, 1)) == 0 - 1)
 
 @test

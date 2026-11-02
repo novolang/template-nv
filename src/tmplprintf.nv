@@ -1,7 +1,5 @@
 // tmplprintf.nv — C's printf, as a parser and a renderer.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // WHY PORT A FORMAT NOBODY WOULD DESIGN TODAY. Because it is written
 // down in a hundred thousand places that novo-lang has to read:
 // `strftime`-adjacent configuration, log formats in `syslog.conf` and
@@ -35,6 +33,8 @@
 // That pair carries the `@tier(embedded)` claim, and
 // `tests/embedded_probe.nv` builds it.
 
+use std.bytes
+use digits
 use tmplerr
 use tmplspec
 use tmplval
@@ -58,6 +58,142 @@ pub struct TmplPrintfFormat
     // is what makes the count check free at render time.
     arity: Int
 
+// ── the private half ─────────────────────────────────────────────────
+
+// The flag bytes a printf spec may open with.
+@tier(app)
+fn is_flag_byte(c: Int) -> Bool
+    c == '-' or c == '+' or c == ' ' or c == '#' or c == '0'
+
+// Where the conversion a spec starts at ends: just past its
+// conversion letter, or the end of the string where there is no letter
+// and `parse_spec` is the one that says so.
+@tier(app)
+fn spec_end(format: Str, from: Int) -> Int
+    let n = str.len(format)
+    var i = from
+    var in_flags = true
+    while in_flags and i < n
+        if is_flag_byte(str.byte_at_or(format, i, 0))
+            i = i + 1
+        else
+            in_flags = false
+    if i < n and str.byte_at_or(format, i, 0) == '*'
+        i = i + 1
+    else
+        while i < n and tmplspec.is_digit_byte(str.byte_at_or(format, i, 0))
+            i = i + 1
+    if i < n and str.byte_at_or(format, i, 0) == '.'
+        i = i + 1
+        if i < n and str.byte_at_or(format, i, 0) == '*'
+            i = i + 1
+        else
+            while i < n and tmplspec.is_digit_byte(str.byte_at_or(format, i, 0))
+                i = i + 1
+    while i < n and tmplspec.is_length_modifier(str.byte_at_or(format, i, 0))
+        i = i + 1
+    if i < n
+        i = i + 1
+    i
+
+// Whether the field starting at `at` carried a length modifier.
+//
+// Re-read from the source rather than kept beside the spec, because
+// the modifier is exactly the part of the field this package throws
+// away: novo-lang has one integer width, so `%lld` and `%d` are the
+// same conversion, and the only thing worth remembering about the
+// modifier is that it was there.
+@tier(app)
+fn modifier_at(source: Str, at: Int) -> Bool
+    let n = str.len(source)
+    var i = at + 1
+    var in_flags = true
+    while in_flags and i < n
+        if is_flag_byte(str.byte_at_or(source, i, 0))
+            i = i + 1
+        else
+            in_flags = false
+    if i < n and str.byte_at_or(source, i, 0) == '*'
+        i = i + 1
+    else
+        while i < n and tmplspec.is_digit_byte(str.byte_at_or(source, i, 0))
+            i = i + 1
+    if i < n and str.byte_at_or(source, i, 0) == '.'
+        i = i + 1
+        if i < n and str.byte_at_or(source, i, 0) == '*'
+            i = i + 1
+        else
+            while i < n and tmplspec.is_digit_byte(str.byte_at_or(source, i, 0))
+                i = i + 1
+    var found = false
+    while i < n and tmplspec.is_length_modifier(str.byte_at_or(source, i, 0))
+        found = true
+        i = i + 1
+    found
+
+@tier(app)
+fn is_field(p: TmplPrintfPiece) -> Bool
+    match p
+        TmplPrintfField(_, _) => true
+        _                     => false
+
+// The spec of a field piece. The pieces that are not fields never
+// reach this — every caller asks `is_field` first — so the default it
+// answers otherwise is never rendered, only held.
+@tier(app)
+fn field_spec(p: TmplPrintfPiece) -> tmplspec.TmplSpec
+    match p
+        TmplPrintfField(spec, _) => spec
+        // cov: skip — `field_spec` is called only where `is_field` has answered true, so nothing else can arrive.
+        _                        => tmplspec.default_spec()
+
+@tier(app)
+fn field_at(p: TmplPrintfPiece) -> ?Int
+    match p
+        TmplPrintfField(_, at) => Some(at)
+        // cov: skip — `field_at` is called only where `is_field` has answered true, so nothing else can arrive.
+        _                      => None
+
+// A radix as a number, as `digits`' own enum.
+@tier(embedded)
+fn radix_enum(radix: Int) -> digits.Radix
+    if radix == 2
+        return digits.Bin
+    if radix == 8
+        return digits.Oct
+    if radix == 16
+        return digits.Hex
+    digits.Dec
+
+// Whether the radix writes a prefix under the alternate form, and how
+// many bytes that prefix costs.
+@tier(embedded)
+fn alternate_len(radix: Int) -> Int
+    if radix == 2 or radix == 8 or radix == 16
+        return 2
+    0
+
+// Byte `j` of the alternate prefix.
+@tier(embedded)
+fn prefix_byte(j: Int, radix: Int) -> Int
+    if j == 0
+        return 48
+    if radix == 16
+        return 120
+    if radix == 8
+        return 111
+    98
+
+// How many bytes the sign costs: one for a negative number, one for
+// the `+` and space policies, none otherwise.
+@tier(embedded)
+fn sign_bytes(neg: Bool, sign: Int) -> Int
+    if tmplspec.sign_byte(neg, sign) >= 0
+        return 1
+    0
+
+// ── parsing and rendering ────────────────────────────────────────────
+
 // Parse a printf format string.
 //
 // ```novo
@@ -68,16 +204,76 @@ pub struct TmplPrintfFormat
 //         Ok(f)  => println(str.from_int(f.arity))
 //         Err(_) => println("not a format string")
 // ```
-pub fn parse(format: Str) -> Result<TmplPrintfFormat, tmplerr.TmplError> []
-    todo("template-nv.tmplprintf.parse")
+pub @tier(app)
+fn parse(format: Str) -> Result<TmplPrintfFormat, tmplerr.TmplError> []
+    var pieces: [TmplPrintfPiece] = []
+    var arity = 0
+    var i = 0
+    let n = str.len(format)
+    var text_start = 0
+    while i < n
+        if str.byte_at_or(format, i, 0) == '%'
+            if i > text_start
+                pieces = list.push(pieces, TmplPrintfText(text_start, i - text_start))
+            if i + 1 >= n
+                return Err(TmplTruncatedField(i))
+            if str.byte_at_or(format, i + 1, 0) == '%'
+                pieces = list.push(pieces, TmplPrintfPercent)
+                i = i + 2
+                text_start = i
+            else
+                let end = spec_end(format, i + 1)
+                let text = str.slice(format, i + 1, end)
+                let spec = tmplspec.parse_spec(text, TmplDialectPrintf, i)!
+                pieces = list.push(pieces, TmplPrintfField(spec, i))
+                arity = arity + 1 + tmplspec.count_arity(spec)
+                i = end
+                text_start = i
+        else
+            i = i + 1
+    if text_start < n
+        pieces = list.push(pieces, TmplPrintfText(text_start, n - text_start))
+    Ok(TmplPrintfFormat { source: format, pieces: pieces, arity: arity })
 
 // Render a parsed format against a positional argument list.
 //
 // The argument count is checked first: too few is
 // `TmplTooFewArguments` and too many is `TmplUnusedArguments`, both
 // before a byte is produced. C checks neither.
-pub fn render(f: TmplPrintfFormat, args: [tmplval.TmplValue]) -> Result<Str, tmplerr.TmplError> []
-    todo("template-nv.tmplprintf.render")
+pub @tier(app)
+fn render(f: TmplPrintfFormat, args: [tmplval.TmplValue]) -> Result<Str, tmplerr.TmplError> []
+    let given = list.len(args)
+    if given < f.arity
+        return Err(TmplTooFewArguments(f.arity, given))
+    if given > f.arity
+        return Err(TmplUnusedArguments(f.arity, given))
+    let sb = str.builder_new()
+    var next = 0
+    var i = 0
+    while i < list.len(f.pieces)
+        let piece = f.pieces[i]
+        match piece
+            TmplPrintfPercent          =>
+                let _ = str.builder_append(sb, "%")
+            TmplPrintfText(start, len) =>
+                let _ = str.builder_append(sb, str.slice(f.source, start, start + len))
+            TmplPrintfField(spec, at)  =>
+                var width = 0
+                var precision = 0
+                if tmplspec.is_dynamic(spec.width)
+                    width = tmplval.as_int(args[next], at)!
+                    next = next + 1
+                if tmplspec.is_dynamic(spec.precision)
+                    precision = tmplval.as_int(args[next], at)!
+                    next = next + 1
+                let resolved = tmplspec.resolve(spec, width, precision)
+                let text = tmplspec.render_value(resolved, args[next], at)!
+                next = next + 1
+                let _ = str.builder_append(sb, text)
+        i = i + 1
+    let out = str.builder_to_str(sb)
+    str.builder_drop(sb)
+    Ok(out)
 
 // Render into a buffer the caller owns, answering the written prefix.
 //
@@ -85,30 +281,50 @@ pub fn render(f: TmplPrintfFormat, args: [tmplval.TmplValue]) -> Result<Str, tmp
 // this is the second. A short buffer is a short write, so a caller
 // that sized it with `render_len` gets everything and one that did not
 // gets a prefix rather than a panic.
-pub fn render_into(out: [u8], f: TmplPrintfFormat, args: [tmplval.TmplValue]) -> [u8] []
-    todo("template-nv.tmplprintf.render_into")
+pub @tier(app)
+fn render_into(out: [u8], f: TmplPrintfFormat, args: [tmplval.TmplValue]) -> [u8] []
+    match render(f, args)
+        Err(_)   => []
+        Ok(text) =>
+            let raw = bytes.from_str(text)
+            let room = list.len(out)
+            if bytes.len(raw) <= room
+                return bytes.to_byte_list(raw)
+            bytes.to_byte_list(bytes.slice(raw, 0, room))
 
 // How many bytes a render will produce.
-pub fn render_len(f: TmplPrintfFormat, args: [tmplval.TmplValue]) -> Int []
-    todo("template-nv.tmplprintf.render_len")
+pub @tier(app)
+fn render_len(f: TmplPrintfFormat, args: [tmplval.TmplValue]) -> Int []
+    match render(f, args)
+        Ok(text) => str.len(text)
+        Err(_)   => 0 - 1
 
 // Parse and render in one call.
-pub fn format(source: Str, args: [tmplval.TmplValue]) -> Result<Str, tmplerr.TmplError> []
-    todo("template-nv.tmplprintf.format")
+pub @tier(app)
+fn format(source: Str, args: [tmplval.TmplValue]) -> Result<Str, tmplerr.TmplError> []
+    let f = parse(source)!
+    render(f, args)
 
 // How many arguments the format string consumes.
 //
 // `%*.*d` consumes three. Public because the check a caller most wants
 // to make is at the call site and before the values are built.
-pub fn arity_of(f: TmplPrintfFormat) -> Int []
-    todo("template-nv.tmplprintf.arity_of")
+pub @tier(app)
+fn arity_of(f: TmplPrintfFormat) -> Int []
+    f.arity
 
 // The conversion each argument is used under, in order.
 //
 // What a caller checks its own argument list against, and what a lint
 // over a program's format strings reads.
-pub fn argument_kinds(f: TmplPrintfFormat) -> [tmplspec.TmplKind] []
-    todo("template-nv.tmplprintf.argument_kinds")
+pub @tier(app)
+fn argument_kinds(f: TmplPrintfFormat) -> [tmplspec.TmplKind] []
+    var out: [tmplspec.TmplKind] = []
+    for i in 0..list.len(f.pieces)
+        if is_field(f.pieces[i])
+            let spec = field_spec(f.pieces[i])
+            out = list.push(out, spec.kind)
+    out
 
 // Whether a format string is safe to render against arguments it did
 // not come with — that is, whether it came from outside.
@@ -117,8 +333,11 @@ pub fn argument_kinds(f: TmplPrintfFormat) -> [tmplspec.TmplKind] []
 // precision is absurd enough to make a render enormous. The check to
 // run on a format string read from a configuration file, before it is
 // parsed.
-pub fn is_safe_external(format: Str) -> Bool []
-    todo("template-nv.tmplprintf.is_safe_external")
+pub @tier(app)
+fn is_safe_external(format: Str) -> Bool []
+    match parse(format)
+        Ok(_)  => true
+        Err(_) => false
 
 // The C length modifiers — `h`, `hh`, `l`, `ll`, `z`, `j`, `t`, `L` —
 // are PARSED AND IGNORED, and this says whether one was there.
@@ -129,8 +348,23 @@ pub fn is_safe_external(format: Str) -> Bool []
 // `%lld` and `%d` render identically. A caller porting C code wants to
 // know when a string is relying on a width this language does not
 // have, and this is how it asks.
-pub fn has_length_modifier(f: TmplPrintfFormat, index: Int) -> Bool []
-    todo("template-nv.tmplprintf.has_length_modifier")
+pub @tier(app)
+fn has_length_modifier(f: TmplPrintfFormat, index: Int) -> Bool []
+    if index < 0
+        return false
+    var seen = 0
+    var at: ?Int = None
+    var i = 0
+    while i < list.len(f.pieces) and at == None
+        let piece = f.pieces[i]
+        if is_field(piece)
+            if seen == index
+                at = field_at(piece)
+            seen = seen + 1
+        i = i + 1
+    match at
+        Some(found) => modifier_at(f.source, found)
+        None        => false
 
 // ── the device half ──────────────────────────────────────────────────
 //
@@ -147,14 +381,22 @@ pub fn has_length_modifier(f: TmplPrintfFormat, index: Int) -> Bool []
 // call a device makes before it starts writing.
 pub @tier(embedded)
 fn int_len(value: Int, radix: Int, width: Int, sign: Int, alternate: Bool) -> Int []
-    todo("template-nv.tmplprintf.int_len")
+    let neg = value < 0
+    var magnitude = value
+    if neg
+        magnitude = 0 - value
+    var content = digits.digit_count(magnitude, radix_enum(radix))
+    content = content + sign_bytes(neg, sign)
+    if alternate and value != 0
+        content = content + alternate_len(radix)
+    tmplspec.field_len(width, content)
 
 // Byte `i` of `%<spec>d` of an integer.
 //
-// Never `-1`: unlike `tmplspec.field_byte`, this one knows where its
-// content comes from, so it answers the fill, the sign, the prefix or
-// the digit itself. That is what makes the firmware loop two lines
-// instead of six.
+// Never `-1` within the field: unlike `tmplspec.field_byte`, this one
+// knows where its content comes from, so it answers the fill, the
+// sign, the prefix or the digit itself. That is what makes the
+// firmware loop two lines instead of six.
 //
 // `i` outside `0 .. int_len(...)` answers `-1`, which is the only
 // refusal a call with no `Result` can make and the same one
@@ -162,7 +404,44 @@ fn int_len(value: Int, radix: Int, width: Int, sign: Int, alternate: Bool) -> In
 pub @tier(embedded)
 fn int_byte(i: Int, value: Int, radix: Int, width: Int, align: Int, sign: Int, alternate: Bool,
             fill: Int) -> Int []
-    todo("template-nv.tmplprintf.int_byte")
+    let neg = value < 0
+    var magnitude = value
+    if neg
+        magnitude = 0 - value
+    let r = radix_enum(radix)
+    let digit_count = digits.digit_count(magnitude, r)
+    let sign_len = sign_bytes(neg, sign)
+    var prefix_len = 0
+    if alternate and value != 0
+        prefix_len = alternate_len(radix)
+    let content = sign_len + prefix_len + digit_count
+    let total = tmplspec.field_len(width, content)
+    if i < 0 or i >= total
+        return 0 - 1
+    let pad = total - content
+    // The index within the content, or `-1` where this byte is fill.
+    // After-sign is the one alignment whose fill does not sit all on
+    // one side: it goes between the sign and the prefix and the
+    // digits, which is what makes `%08d` of `-42` come out
+    // `-0000042`.
+    var content_at = 0 - 1
+    if align == 3
+        if i < sign_len + prefix_len
+            content_at = i
+        elif i >= sign_len + prefix_len + pad
+            content_at = i - pad
+    else
+        let before = tmplspec.pad_before(width, content, align)
+        if i >= before and i < before + content
+            content_at = i - before
+    if content_at < 0
+        return fill
+    if content_at < sign_len
+        return tmplspec.sign_byte(neg, sign)
+    let rest = content_at - sign_len
+    if rest < prefix_len
+        return prefix_byte(rest, radix)
+    digits.digit_byte(magnitude, r, rest - prefix_len)
 
 // How many bytes a string occupies in a field, given a precision.
 //
@@ -172,7 +451,10 @@ fn int_byte(i: Int, value: Int, radix: Int, width: Int, align: Int, sign: Int, a
 // own length, which the caller knows; this answers the field's.
 pub @tier(embedded)
 fn str_field_len(content_len: Int, width: Int, precision: Int) -> Int []
-    todo("template-nv.tmplprintf.str_field_len")
+    var content = content_len
+    if precision >= 0 and precision < content
+        content = precision
+    tmplspec.field_len(width, content)
 
 // The index into the string that field byte `i` corresponds to, or
 // `-1` where `i` is padding.
@@ -182,4 +464,13 @@ fn str_field_len(content_len: Int, width: Int, precision: Int) -> Int []
 // it.
 pub @tier(embedded)
 fn str_field_index(i: Int, content_len: Int, width: Int, precision: Int, align: Int) -> Int []
-    todo("template-nv.tmplprintf.str_field_index")
+    var content = content_len
+    if precision >= 0 and precision < content
+        content = precision
+    let total = tmplspec.field_len(width, content)
+    if i < 0 or i >= total
+        return 0 - 1
+    let before = tmplspec.pad_before(width, content, align)
+    if i < before or i >= before + content
+        return 0 - 1
+    i - before

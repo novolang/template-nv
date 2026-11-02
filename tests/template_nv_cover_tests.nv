@@ -1,0 +1,1432 @@
+// template_nv_cover_tests.nv — the paths the four published suites do
+// not walk.
+//
+// This suite is the package's own, not the release's: the four that
+// shipped state the design's claims, and this one goes after the
+// branches behind them — every conversion of every dialect, every
+// refusal with a byte in it, and the device arithmetic that otherwise
+// runs only inside the probe.
+//
+// A line here is worth more than a `cov: skip` marker: a marker says
+// something cannot be reached, and almost everything below CAN be, it
+// was just nobody's assertion.
+
+use std.bytes
+use std.test
+use std.list
+use tmplerr
+use tmplprintf
+use tmplpy
+use tmplrust
+use tmplspec
+use tmplsub
+use tmplval
+
+// A zeroed buffer of `n` bytes — what a caller hands `render_into`
+// when it wants to see the short-write behaviour without a heap list
+// it has to size by hand.
+fn buffer(n: Int) -> [u8]
+    bytes.to_byte_list(bytes.zeros(n))
+
+// ── tmplerr: every refusal ───────────────────────────────────────────
+
+@test
+fn test_every_refusal_carries_a_message_and_a_position() [io]
+    let faults = [TmplTruncatedField(3),
+                  TmplUnbalancedBrace(4),
+                  TmplUnknownConversion(5, 113),
+                  TmplBadFlag(6, 94),
+                  TmplBadCount(7, 1000000),
+                  TmplBadFieldPath(8),
+                  TmplWriteBackRefused(9),
+                  TmplNestingTooDeep(10, 1)]
+    for i in 0..list.len(faults)
+        let e = faults[i]
+        test.assert(str.len(e.message()) > 0)
+        test.assert(tmplerr.offset_of(e) == i + 3)
+        test.assert(tmplerr.is_format_fault(e))
+
+    test.case("and the four that are about the call rather than the string")
+    let calls = [TmplMissingArgument(2, 7),
+                 TmplMissingKey(1, "nope"),
+                 TmplIndexOutOfRange(0, 3, 2),
+                 TmplTooFewArguments(2, 1),
+                 TmplUnusedArguments(1, 3),
+                 TmplWrongValueKind(4, "int", "str")]
+    for k in 0..list.len(calls)
+        let e = calls[k]
+        test.assert(str.len(e.message()) > 0)
+        test.assert(not tmplerr.is_format_fault(e))
+    test.assert(tmplerr.offset_of(TmplTooFewArguments(2, 1)) == 0 - 1)
+    test.assert(tmplerr.offset_of(TmplUnusedArguments(1, 3)) == 0 - 1)
+    test.assert(tmplerr.offset_of(TmplMissingKey(1, "nope")) == 1)
+    test.assert(tmplerr.offset_of(TmplIndexOutOfRange(0, 3, 2)) == 0)
+    test.assert(tmplerr.offset_of(TmplWrongValueKind(4, "int", "str")) == 4)
+    test.assert(tmplerr.offset_of(TmplMissingArgument(2, 7)) == 2)
+
+@test
+fn test_the_caret_line_underlines_the_byte_it_names() [io]
+    test.case("a byte inside the string")
+    test.assert_eq_str(tmplerr.underline(TmplTruncatedField(4), "%6.2f"), "    ^")
+
+    test.case("an offset past the end points at the last byte, not past the line")
+    test.assert_eq_str(tmplerr.underline(TmplTruncatedField(99), "abc"), "  ^")
+
+    test.case("and a refusal with no position has no caret")
+    test.assert_eq_str(tmplerr.underline(TmplTooFewArguments(2, 1), "%d %d"), "")
+    test.assert_eq_str(tmplerr.underline(TmplTruncatedField(0), ""), "")
+
+// ── tmplval: the tree ────────────────────────────────────────────────
+
+@test
+fn test_the_value_tree_reads_back_under_every_kind() [io]
+    test.case("the kind's own name, which is what a refusal prints")
+    test.assert_eq_str(tmplval.kind_name(TmplNone), "none")
+    test.assert_eq_str(tmplval.kind_name(TmplBool(true)), "bool")
+    test.assert_eq_str(tmplval.kind_name(TmplInt(1)), "int")
+    test.assert_eq_str(tmplval.kind_name(TmplFloat(1.0)), "float")
+    test.assert_eq_str(tmplval.kind_name(TmplStr("a")), "str")
+    test.assert_eq_str(tmplval.kind_name(tmplval.list_of([])), "list")
+    test.assert_eq_str(tmplval.kind_name(tmplval.map_of([])), "map")
+
+    test.case("which of them a numeric conversion may be applied to")
+    test.assert(tmplval.is_numeric(TmplInt(1)))
+    test.assert(tmplval.is_numeric(TmplFloat(1.0)))
+    test.assert(not tmplval.is_numeric(TmplStr("1")))
+    test.assert(not tmplval.is_numeric(TmplNone))
+
+    test.case("text, which is what an unspecced field inserts")
+    test.assert_eq_str(tmplval.as_text(TmplNone), "")
+    test.assert_eq_str(tmplval.as_text(TmplBool(false)), "false")
+    test.assert_eq_str(tmplval.as_text(TmplInt(4 - 2)), "2")
+    test.assert_eq_str(tmplval.as_text(TmplStr("ada")), "ada")
+    test.assert_eq_str(tmplval.as_text(tmplval.list_of([TmplInt(1), TmplInt(2)])), "[1, 2]")
+    test.assert_eq_str(tmplval.as_text(tmplval.map_of([tmplval.pair("a", TmplInt(1))])),
+                       "{a: 1}")
+
+    test.case("debug, which is the same with a string's escapes written")
+    test.assert_eq_str(tmplval.as_debug(TmplNone), "none")
+    test.assert_eq_str(tmplval.as_debug(TmplBool(true)), "true")
+    test.assert_eq_str(tmplval.as_debug(TmplInt(7)), "7")
+    test.assert_eq_str(tmplval.as_debug(TmplStr("a b")), "\"a b\"")
+    test.assert_eq_str(tmplval.as_debug(tmplval.list_of([TmplStr("x")])), "[\"x\"]")
+    test.assert_eq_str(tmplval.as_debug(tmplval.map_of([tmplval.pair("a", TmplStr("x"))])),
+                       "{a: \"x\"}")
+
+@test
+fn test_the_tree_indexes_walks_and_refuses() [io]
+    let items = tmplval.list_of([TmplStr("a"), TmplStr("b")])
+    let m = tmplval.map_of([tmplval.pair("n", TmplInt(1))])
+
+    test.case("a list answers by index and a map by key, and neither by the other")
+    test.assert_eq_str(tmplval.as_text(tmplval.at(items, 1)!), "b")
+    test.assert(tmplval.at(items, 2) == None)
+    test.assert(tmplval.at(items, 0 - 1) == None)
+    test.assert(tmplval.at(TmplStr("a"), 0) == None)
+    test.assert(tmplval.at(m, 0) == None)
+    test.assert_eq_str(tmplval.as_text(tmplval.get(m, "n")!), "1")
+    test.assert(tmplval.get(m, "no") == None)
+    test.assert(tmplval.get(items, "a") == None)
+    test.assert(tmplval.len(items) == 2)
+    test.assert(tmplval.len(m) == 1)
+    test.assert(tmplval.len(TmplInt(3)) == 0)
+
+    test.case("the keys a map was built with, in order")
+    let two = tmplval.with(m, "b", TmplInt(2))
+    test.assert_eq_str(tmplval.as_text(tmplval.get(two, "b")!), "2")
+    test.assert_eq(tmplval.keys(two), ["n", "b"])
+    test.assert_eq(tmplval.keys(items), [])
+    test.assert_eq(tmplval.keys(tmplval.with(TmplStr("x"), "k", TmplInt(1))), ["k"])
+
+    test.case("a path walks attributes, indexes and keys")
+    let deep = tmplval.map_of([tmplval.pair("users",
+                    tmplval.list_of([tmplval.map_of([tmplval.pair("id", TmplInt(9))])]))])
+    let steps = [TmplStepAttr("users"), TmplStepIndex(0), TmplStepKey("id")]
+    test.assert_eq_str(tmplval.as_text(tmplval.walk(deep, steps, 0)!), "9")
+    test.assert_eq_str(tmplval.as_text(tmplval.walk(deep, [], 0)!), tmplval.as_text(deep))
+
+    test.case("and says which step failed, and where it was written")
+    match tmplval.walk(deep, [TmplStepAttr("nope")], 5)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplMissingKey(at, key) => test.assert(at == 5 and key == "nope")
+                _                       => test.assert(false)
+    match tmplval.walk(deep, [TmplStepIndex(4)], 6)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplIndexOutOfRange(_, index, length) => test.assert(index == 4 and length == 1)
+                _                                     => test.assert(false)
+    match tmplval.walk(deep, [TmplStepKey("k")], 7)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplMissingKey(_, key) => test.assert(key == "k")
+                _                      => test.assert(false)
+
+    test.case("converting, and refusing by name what is not a number")
+    test.assert(tmplval.as_int(TmplInt(3), 0) == Ok(3))
+    test.assert(tmplval.as_float(TmplInt(3), 0) == Ok(3.0))
+    test.assert(tmplval.as_float(TmplFloat(1.5), 0) == Ok(1.5))
+    match tmplval.as_int(TmplStr("3"), 2)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplWrongValueKind(at, wanted, found) =>
+                    test.assert(at == 2 and wanted == "int" and found == "str")
+                _                                     => test.assert(false)
+    match tmplval.as_float(TmplNone, 1)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplWrongValueKind(_, wanted, found) =>
+                    test.assert(wanted == "float" and found == "none")
+                _                                    => test.assert(false)
+
+// ── tmplsub: the other two syntaxes and the bounded render ───────────
+
+@test
+fn test_the_single_brace_and_backslash_syntaxes() [io]
+    let ctx = tmplval.map_of([tmplval.pair("name", TmplStr("ada"))])
+    let single = TmplPolicy { syntax: TmplSyntaxSingleBrace, escape: TmplEscapeDouble,
+                              missing: TmplMissingRefuse, allow_bare: false, max_output: 0 }
+    test.case("a single brace, with the braces doubled to write a literal")
+    test.assert(tmplsub.substitute("{name} here", ctx, single) == Ok("ada here"))
+    test.assert(tmplsub.substitute("{{name}}", ctx, single) == Ok("{name}"))
+    test.assert(tmplsub.escape_literal("{name}", single) == "{{name}}")
+
+    test.case("a backslash escape, in both syntaxes")
+    let dollar = TmplPolicy { syntax: TmplSyntaxDollar, escape: TmplEscapeBackslash,
+                              missing: TmplMissingRefuse, allow_bare: true, max_output: 0 }
+    test.assert(tmplsub.substitute("\\\${name}", ctx, dollar) == Ok("\${name}"))
+    test.assert(tmplsub.substitute("\\\$name", ctx, dollar) == Ok("\$name"))
+    test.assert(tmplsub.substitute("a\\\\b", ctx, dollar) == Ok("a\\b"))
+    test.assert(tmplsub.substitute("\\q", ctx, dollar) == Ok("\\q"))
+    test.assert(tmplsub.escape_literal("\$a\\b", dollar) == "\\\$a\\\\b")
+    test.assert(tmplsub.escape_literal("plain", dollar) == "plain")
+
+    let braces = TmplPolicy { syntax: TmplSyntaxBrace, escape: TmplEscapeBackslash,
+                              missing: TmplMissingRefuse, allow_bare: false, max_output: 0 }
+    test.assert(tmplsub.substitute("a\\{{name}}", ctx, braces) == Ok("a{{name}}"))
+    test.assert(tmplsub.escape_literal("{{name}}", braces) == "\\{{name\\}}")
+
+@test
+fn test_the_policies_that_are_not_the_defaults() [io]
+    let ctx = tmplval.map_of([tmplval.pair("n", TmplInt(5))])
+
+    test.case("no escape at all: a doubled sigil is not a literal, it is a refusal")
+    let none = TmplPolicy { syntax: TmplSyntaxDollar, escape: TmplEscapeNone,
+                            missing: TmplMissingRefuse, allow_bare: true, max_output: 0 }
+    match tmplsub.parse("\$\$", none)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    test.assert(tmplsub.escape_literal("\$\$", none) == "\$\$")
+
+    test.case("a bare name can be turned off, and then a lone sigil is text")
+    let braced = TmplPolicy { syntax: TmplSyntaxDollar, escape: TmplEscapeDouble,
+                              missing: TmplMissingRefuse, allow_bare: false, max_output: 0 }
+    match tmplsub.parse("hi \$n", braced)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplTruncatedField(at) => test.assert(at == 3)
+                _                      => test.assert(false)
+
+    test.case("and the two missing-name policies besides the refusal")
+    let blank = TmplPolicy { syntax: TmplSyntaxDollar, escape: TmplEscapeDouble,
+                             missing: TmplMissingEmpty, allow_bare: true, max_output: 0 }
+    let keep = TmplPolicy { syntax: TmplSyntaxDollar, escape: TmplEscapeDouble,
+                            missing: TmplMissingKeep, allow_bare: true, max_output: 0 }
+    let empty = tmplval.map_of([])
+    test.assert(tmplsub.substitute("a\${gone}b", empty, blank) == Ok("ab"))
+    test.assert(tmplsub.substitute("a\${gone}b", empty, keep) == Ok("a\${gone}b"))
+    test.assert(tmplsub.substitute("a\$gone b", empty, keep) == Ok("a\${gone} b"))
+    test.assert(tmplsub.substitute("\${n}", ctx, keep) == Ok("5"))
+
+@test
+fn test_a_bounded_render_and_the_other_buffer_paths() [io]
+    let ctx = tmplval.map_of([tmplval.pair("n", TmplInt(123456))])
+    let bounded = TmplPolicy { syntax: TmplSyntaxDollar, escape: TmplEscapeDouble,
+                               missing: TmplMissingRefuse, allow_bare: true, max_output: 4 }
+    let t = tmplsub.parse("v=\${n}", bounded)!
+    test.case("a render past the policy's bound is refused rather than truncated")
+    match tmplsub.render(t, ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplBadCount(_, limit) => test.assert(limit == 4)
+                _                      => test.assert(false)
+    test.assert(tmplsub.render_len(t, ctx) == 0 - 1)
+
+    test.case("a bound that has room, or none at all")
+    let roomy = TmplPolicy { syntax: TmplSyntaxDollar, escape: TmplEscapeDouble,
+                             missing: TmplMissingRefuse, allow_bare: true, max_output: 64 }
+    let r = tmplsub.parse("v=\${n}", roomy)!
+    test.assert(tmplsub.render(r, ctx) == Ok("v=123456"))
+    test.assert(tmplsub.render_len(r, ctx) == 8)
+
+    test.case("into a buffer big enough, and into one that is not")
+    test.assert(list.len(tmplsub.render_into([], r, ctx)) == 0)
+    test.assert(list.len(tmplsub.render_into(buffer(10), r, ctx)) == 8)
+    test.assert(list.len(tmplsub.render_into(buffer(3), r, ctx)) == 3)
+    test.assert(list.len(tmplsub.render_into(buffer(9), t, ctx)) == 0)
+
+    test.case("names are listed once each and in the order they are mentioned")
+    let twice = tmplsub.parse("\${a} \${b} \${a}", tmplsub.default_policy())!
+    test.assert(tmplsub.name_count(twice) == 3)
+    test.assert_eq(tmplsub.names(twice), ["a", "b", "a"])
+    test.assert_eq(tmplsub.missing_names(twice, ctx), ["a", "b"])
+
+// ── tmplspec: the spec itself ────────────────────────────────────────
+
+@test
+fn test_a_spec_parses_and_prints_in_every_dialect() [io]
+    test.case("the three spellings of one decision")
+    let p = tmplspec.parse_spec("-08.3f", TmplDialectPrintf, 0)!
+    test.assert_eq_str(tmplspec.format_spec(p, TmplDialectPrintf), "-08.3f")
+    test.assert_eq_str(tmplspec.format_spec(p, TmplDialectPython), "<08.3f")
+    test.assert_eq_str(tmplspec.format_spec(p, TmplDialectRust), "<08.3")
+
+    test.case("every conversion letter, and the radix each counts in")
+    test.assert(tmplspec.radix_of(TmplKindDec) == 10)
+    test.assert(tmplspec.radix_of(TmplKindHexLower) == 16)
+    test.assert(tmplspec.radix_of(TmplKindHexUpper) == 16)
+    test.assert(tmplspec.radix_of(TmplKindOct) == 8)
+    test.assert(tmplspec.radix_of(TmplKindBin) == 2)
+    test.assert(tmplspec.radix_of(TmplKindStr) == 0)
+    test.assert(tmplspec.is_numeric(TmplKindDec))
+    test.assert(tmplspec.is_numeric(TmplKindChar))
+    test.assert(tmplspec.is_numeric(TmplKindFixed))
+    test.assert(tmplspec.is_numeric(TmplKindExpUpper))
+    test.assert(tmplspec.is_numeric(TmplKindGeneralLower))
+    test.assert(tmplspec.is_numeric(TmplKindPercent))
+    test.assert(not tmplspec.is_numeric(TmplKindStr))
+    test.assert(not tmplspec.is_numeric(TmplKindDebug))
+    test.assert(not tmplspec.is_numeric(TmplKindDefault))
+
+    // Every letter prints back as itself, except the three glibc
+    // spells twice and this package folds to one: `%i` and `%u` are
+    // `%d`, and `%F` is `%f`. The fold is the point of one spec type
+    // for three dialects, so it is asserted here rather than left to
+    // be discovered.
+    let letters = ["d", "x", "X", "o", "b", "c", "s", "f", "e", "E", "g", "G"]
+    var i = 0
+    while i < list.len(letters)
+        let s = tmplspec.parse_spec(letters[i], TmplDialectPrintf, 0)!
+        let back = tmplspec.format_spec(s, TmplDialectPrintf)
+        test.assert_eq_str(back, letters[i])
+        i = i + 1
+    let folds = ["i", "u", "F"]
+    let folded = ["d", "d", "f"]
+    var k = 0
+    while k < list.len(folds)
+        let s = tmplspec.parse_spec(folds[k], TmplDialectPrintf, 0)!
+        test.assert_eq_str(tmplspec.format_spec(s, TmplDialectPrintf), folded[k])
+        k = k + 1
+
+    test.case("the alternate form's prefix per kind")
+    let hex = tmplspec.parse_spec("#x", TmplDialectPrintf, 0)!
+    test.assert_eq_str(tmplspec.alternate_prefix(hex), "0x")
+    let upper = tmplspec.parse_spec("#X", TmplDialectPrintf, 0)!
+    test.assert_eq_str(tmplspec.alternate_prefix(upper), "0X")
+    let oct_ = tmplspec.parse_spec("#o", TmplDialectPrintf, 0)!
+    test.assert_eq_str(tmplspec.alternate_prefix(oct_), "0o")
+    let bin_ = tmplspec.parse_spec("#b", TmplDialectPrintf, 0)!
+    test.assert_eq_str(tmplspec.alternate_prefix(bin_), "0b")
+    test.assert_eq_str(tmplspec.alternate_prefix(p), "")
+
+    test.case("the sign and the fill, which the dialects write differently")
+    // Rust can write the byte but not the meaning: `{: }` is accepted
+    // by rustc and pads nothing, so `check_for` refuses this spec for
+    // Rust while `format_spec` still prints the bytes it has.
+    let spaced = tmplspec.parse_spec(" d", TmplDialectPrintf, 0)!
+    test.assert_eq_str(tmplspec.format_spec(spaced, TmplDialectRust), " ")
+    test.assert(list.len(tmplspec.check_for(spaced, TmplDialectRust)) == 1)
+    let plus = tmplspec.parse_spec("+d", TmplDialectPrintf, 0)!
+    test.assert_eq_str(tmplspec.format_spec(plus, TmplDialectPython), "+d")
+    let centred = tmplspec.parse_spec("*^7", TmplDialectPython, 0)!
+    test.assert_eq_str(tmplspec.format_spec(centred, TmplDialectPython), "*^7")
+    // printf has no fill byte: the fill is dropped, and the centring
+    // printf also has not is what the refusal is about.
+    test.assert_eq_str(tmplspec.format_spec(centred, TmplDialectPrintf), "7")
+    test.assert(list.len(tmplspec.check_for(centred, TmplDialectPrintf)) == 2)
+
+    test.case("the C length modifiers are parsed and then ignored")
+    let long = tmplspec.parse_spec("lld", TmplDialectPrintf, 0)!
+    test.assert_eq_str(tmplspec.format_spec(long, TmplDialectPrintf), "d")
+    let size = tmplspec.parse_spec("zu", TmplDialectPrintf, 0)!
+    test.assert_eq_str(tmplspec.format_spec(size, TmplDialectPrintf), "d")
+
+    test.case("the counts, in both spellings")
+    let from_next = tmplspec.parse_spec(".*f", TmplDialectPrintf, 0)!
+    test.assert(tmplspec.count_arity(from_next) == 1)
+    test.assert(tmplspec.precision_of(from_next) == 0 - 1)
+    test.assert_eq_str(tmplspec.format_spec(from_next, TmplDialectPrintf), ".*f")
+    test.assert_eq_str(tmplspec.format_spec(from_next, TmplDialectRust), ".*")
+
+    let star = tmplspec.parse_spec("*d", TmplDialectPrintf, 0)!
+    test.assert(tmplspec.count_arity(star) == 1)
+    test.assert_eq_str(tmplspec.format_spec(star, TmplDialectPrintf), "*d")
+
+    let both = tmplspec.parse_spec("*.*f", TmplDialectPrintf, 0)!
+    test.assert(tmplspec.count_arity(both) == 2)
+
+    // A Python field with no type letter keeps none in Rust: the kind
+    // is the default one there too, and `{w}` names the same field.
+    let named = tmplspec.parse_spec("{w}d", TmplDialectPython, 0)!
+    test.assert_eq_str(tmplspec.format_spec(named, TmplDialectPython), "{w}d")
+    test.assert_eq_str(tmplspec.format_spec(named, TmplDialectRust), "w\$")
+    test.assert(tmplspec.count_arity(named) == 0)
+
+    let numbered = tmplspec.parse_spec("{1}d", TmplDialectPython, 0)!
+    test.assert_eq_str(tmplspec.format_spec(numbered, TmplDialectRust), "1\$")
+    let auto = tmplspec.parse_spec("{}d", TmplDialectPython, 0)!
+    test.assert_eq_str(tmplspec.format_spec(auto, TmplDialectRust), "*")
+
+    test.case("resolving a count, including a negative width, which means left")
+    let r = tmplspec.resolve(both, 8, 3)
+    test.assert(tmplspec.width_of(r) == 8)
+    test.assert(tmplspec.precision_of(r) == 3)
+    test.assert_eq_str(tmplspec.format_spec(r, TmplDialectPrintf), "8.3f")
+    let left = tmplspec.resolve(star, 0 - 6, 0)
+    test.assert(tmplspec.effective_align(left) == TmplAlignLeft)
+    test.assert(tmplspec.width_of(left) == 6)
+    let bare = tmplspec.resolve(both, 8, 0 - 1)
+    test.assert(tmplspec.precision_of(bare) == 0 - 1)
+
+    test.case("a spec with nothing in it, and a value's own default kind")
+    let d = tmplspec.default_spec()
+    test.assert(tmplspec.width_of(d) == 0 - 1)
+    test.assert(tmplspec.precision_of(d) == 0 - 1)
+    test.assert(tmplspec.count_arity(d) == 0)
+    test.assert_eq_str(tmplspec.format_spec(d, TmplDialectPrintf), "")
+    test.assert(tmplspec.effective_align(d) == TmplAlignLeft)
+
+@test
+fn test_a_spec_a_dialect_cannot_spell_says_so() [io]
+    test.case("one spec type for three syntaxes is the cost, made visible")
+    let grouping = tmplspec.parse_spec(",d", TmplDialectPython, 0)!
+    test.assert(list.len(tmplspec.check_for(grouping, TmplDialectRust)) == 1)
+    test.assert(list.len(tmplspec.check_for(grouping, TmplDialectPython)) == 0)
+    let percent = tmplspec.parse_spec(".2%", TmplDialectPython, 0)!
+    test.assert(list.len(tmplspec.check_for(percent, TmplDialectPrintf)) == 1)
+    let centre = tmplspec.parse_spec("^7", TmplDialectPython, 0)!
+    test.assert(list.len(tmplspec.check_for(centre, TmplDialectPrintf)) == 1)
+    test.assert(list.len(tmplspec.check_for(centre, TmplDialectPython)) == 0)
+    let after = tmplspec.parse_spec("=7d", TmplDialectPython, 0)!
+    test.assert(list.len(tmplspec.check_for(after, TmplDialectPrintf)) == 1)
+    let debug = tmplspec.parse_spec("?", TmplDialectRust, 0)!
+    test.assert(list.len(tmplspec.check_for(debug, TmplDialectPython)) == 1)
+    test.assert(list.len(tmplspec.check_for(debug, TmplDialectRust)) == 0)
+    let wide = tmplspec.parse_spec("{w}d", TmplDialectPython, 0)!
+    test.assert(list.len(tmplspec.check_for(wide, TmplDialectPrintf)) == 1)
+
+    test.case("and the refusals themselves, in the dialect that cannot spell it")
+    match tmplspec.parse_spec("^7", TmplDialectPrintf, 1)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match tmplspec.parse_spec("q", TmplDialectPrintf, 2)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplUnknownConversion(at, c) => test.assert(at == 2 and c == 113)
+                _                            => test.assert(false)
+    match tmplspec.parse_spec("9999999d", TmplDialectPrintf, 0)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplBadCount(_, limit) => test.assert(limit == 1000000)
+                _                      => test.assert(false)
+    match tmplspec.parse_spec("", TmplDialectPrintf, 0)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplTruncatedField(_) => test.assert(true)
+                _                     => test.assert(false)
+    match tmplspec.parse_spec("dd", TmplDialectPrintf, 0)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match tmplspec.parse_spec("xq", TmplDialectPython, 0)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    // `9` is a positional field with no spec at all — Python's own
+    // `"{9}"` — so it parses and names argument nine.
+    match tmplspec.parse_spec("9", TmplDialectPython, 0)
+        Ok(s)  => test.assert(tmplspec.count_arity(s) == 0)
+        Err(_) => test.assert(false)
+    match tmplspec.parse_spec("{}d", TmplDialectPython, 0)
+        Ok(_)  => test.assert(true)
+        Err(_) => test.assert(false)
+    match tmplspec.parse_spec("{{}}d", TmplDialectPython, 0)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplNestingTooDeep(_, limit) => test.assert(limit == 1)
+                _                            => test.assert(false)
+    match tmplspec.parse_spec("{d", TmplDialectPython, 0)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_device_arithmetic_is_integer_algebra() [io]
+    test.case("a width smaller than the content grows the field, never truncates")
+    test.assert(tmplspec.field_len(6, 3) == 6)
+    test.assert(tmplspec.field_len(2, 5) == 5)
+    test.assert(tmplspec.field_len(5, 5) == 5)
+
+    test.case("the pad split, in all four alignments")
+    test.assert(tmplspec.pad_before(6, 3, 0) == 0)
+    test.assert(tmplspec.pad_after(6, 3, 0) == 3)
+    test.assert(tmplspec.pad_before(6, 3, 1) == 3)
+    test.assert(tmplspec.pad_after(6, 3, 1) == 0)
+    test.assert(tmplspec.pad_before(6, 3, 2) == 1)
+    test.assert(tmplspec.pad_after(6, 3, 2) == 2)
+    test.assert(tmplspec.pad_before(6, 3, 3) == 3)
+    test.assert(tmplspec.pad_after(6, 3, 3) == 0)
+    test.assert(tmplspec.pad_before(2, 5, 1) == 0)
+    test.assert(tmplspec.pad_after(2, 5, 0) == 0)
+
+    test.case("byte i of a padded field, and the index into the content")
+    test.assert(tmplspec.field_byte(0, 6, 3, 1, 32) == 32)
+    test.assert(tmplspec.field_byte(3, 6, 3, 1, 32) == 0 - 1)
+    test.assert(tmplspec.field_byte(5, 6, 3, 1, 32) == 0 - 1)
+    test.assert(tmplspec.field_byte(6, 6, 3, 1, 32) == 0 - 1)
+    test.assert(tmplspec.field_byte(0 - 1, 6, 3, 1, 32) == 0 - 1)
+    test.assert(tmplspec.field_byte(0, 2, 5, 1, 32) == 0 - 1)
+    test.assert(tmplspec.content_index(0, 6, 3, 1) == 0 - 1)
+    test.assert(tmplspec.content_index(3, 6, 3, 1) == 0)
+    test.assert(tmplspec.content_index(5, 6, 3, 1) == 2)
+    test.assert(tmplspec.content_index(6, 6, 3, 1) == 0 - 1)
+    test.assert(tmplspec.content_index(0 - 1, 6, 3, 1) == 0 - 1)
+
+    test.case("the sign byte, under all three policies and both signs")
+    test.assert(tmplspec.sign_byte(true, 0) == 45)
+    test.assert(tmplspec.sign_byte(true, 1) == 45)
+    test.assert(tmplspec.sign_byte(true, 2) == 45)
+    test.assert(tmplspec.sign_byte(false, 0) == 0 - 1)
+    test.assert(tmplspec.sign_byte(false, 1) == 43)
+    test.assert(tmplspec.sign_byte(false, 2) == 32)
+
+    test.case("a multi-byte fill costs more than one byte")
+    test.assert(tmplspec.fill_len(32) == 1)
+    test.assert(tmplspec.fill_len(0 - 1) == 1)
+    test.assert(tmplspec.fill_len(200) == 2)
+    test.assert(tmplspec.fill_len(3000) == 3)
+    test.assert(tmplspec.fill_len(70000) == 4)
+
+// ── tmplprintf: every conversion ─────────────────────────────────────
+
+@test
+fn test_every_printf_conversion_renders() [io]
+    test.case("the integers, in every radix the dialect has")
+    test.assert(tmplprintf.format("%d", [TmplInt(42)]) == Ok("42"))
+    test.assert(tmplprintf.format("%i", [TmplInt(0 - 7)]) == Ok("-7"))
+    test.assert(tmplprintf.format("%u", [TmplInt(42)]) == Ok("42"))
+    test.assert(tmplprintf.format("%x", [TmplInt(255)]) == Ok("ff"))
+    test.assert(tmplprintf.format("%X", [TmplInt(255)]) == Ok("FF"))
+    test.assert(tmplprintf.format("%o", [TmplInt(8)]) == Ok("10"))
+    test.assert(tmplprintf.format("%b", [TmplInt(5)]) == Ok("101"))
+    test.assert(tmplprintf.format("%#x", [TmplInt(255)]) == Ok("0xff"))
+    test.assert(tmplprintf.format("%#X", [TmplInt(255)]) == Ok("0XFF"))
+    test.assert(tmplprintf.format("%#o", [TmplInt(8)]) == Ok("0o10"))
+    test.assert(tmplprintf.format("%#b", [TmplInt(5)]) == Ok("0b101"))
+    test.assert(tmplprintf.format("%#x", [TmplInt(0)]) == Ok("0"))
+
+    test.case("the sign policies")
+    test.assert(tmplprintf.format("%+d", [TmplInt(3)]) == Ok("+3"))
+    test.assert(tmplprintf.format("% d", [TmplInt(3)]) == Ok(" 3"))
+    test.assert(tmplprintf.format("%+d", [TmplInt(0 - 3)]) == Ok("-3"))
+
+    test.case("the width and the flags that move the padding")
+    test.assert(tmplprintf.format("%5d", [TmplInt(42)]) == Ok("   42"))
+    test.assert(tmplprintf.format("%-5d", [TmplInt(42)]) == Ok("42   "))
+    test.assert(tmplprintf.format("%05d", [TmplInt(42)]) == Ok("00042"))
+    test.assert(tmplprintf.format("%05d", [TmplInt(0 - 42)]) == Ok("-0042"))
+    test.assert(tmplprintf.format("%2d", [TmplInt(12345)]) == Ok("12345"))
+
+    test.case("a character, which is the number as one byte")
+    test.assert(tmplprintf.format("%c", [TmplInt(65)]) == Ok("A"))
+    test.assert(tmplprintf.format("%5c", [TmplInt(65)]) == Ok("    A"))
+
+    test.case("a string, and the precision that truncates it")
+    test.assert(tmplprintf.format("%s", [TmplStr("hello")]) == Ok("hello"))
+    test.assert(tmplprintf.format("%.3s", [TmplStr("hello")]) == Ok("hel"))
+    test.assert(tmplprintf.format("%8.3s", [TmplStr("hello")]) == Ok("     hel"))
+    test.assert(tmplprintf.format("%-8.3s|", [TmplStr("hello")]) == Ok("hel     |"))
+
+    test.case("the floats, in every notation")
+    test.assert(tmplprintf.format("%f", [TmplFloat(1.5)]) == Ok("1.500000"))
+    test.assert(tmplprintf.format("%.2f", [TmplFloat(3.14159)]) == Ok("3.14"))
+    test.assert(tmplprintf.format("%F", [TmplFloat(1.5)]) == Ok("1.500000"))
+    test.assert(tmplprintf.format("%.0f", [TmplFloat(2.5)]) == Ok("2"))
+    test.assert(tmplprintf.format("%e", [TmplFloat(1234.5)]) == Ok("1.234500e+03"))
+    test.assert(tmplprintf.format("%E", [TmplFloat(1234.5)]) == Ok("1.234500E+03"))
+    test.assert(tmplprintf.format("%.0e", [TmplFloat(0.0)]) == Ok("0e+00"))
+    test.assert(tmplprintf.format("%g", [TmplFloat(0.0001)]) == Ok("0.0001"))
+    test.assert(tmplprintf.format("%G", [TmplFloat(123456789.0)]) == Ok("1.23457E+08"))
+    test.assert(tmplprintf.format("%.3g", [TmplFloat(1234.0)]) == Ok("1.23e+03"))
+    test.assert(tmplprintf.format("%.6g", [TmplFloat(1.5)]) == Ok("1.5"))
+    test.assert(tmplprintf.format("%.2f", [TmplInt(3)]) == Ok("3.00"))
+    test.assert(tmplprintf.format("%f", [TmplFloat(0.0 - 2.5)]) == Ok("-2.500000"))
+
+    test.case("a literal percent, which consumes no argument")
+    test.assert(tmplprintf.format("100%% sure", []) == Ok("100% sure"))
+    test.assert(tmplprintf.format("%d%%", [TmplInt(5)]) == Ok("5%"))
+
+    test.case("the count taken from the argument list, in both positions")
+    test.assert(tmplprintf.format("%*d", [TmplInt(5), TmplInt(42)]) == Ok("   42"))
+    test.assert(tmplprintf.format("%.*f", [TmplInt(2), TmplFloat(3.14159)]) == Ok("3.14"))
+    test.assert(tmplprintf.format("%*.*f", [TmplInt(8), TmplInt(3), TmplFloat(3.14159)])
+                == Ok("   3.142"))
+    test.assert(tmplprintf.format("%*d", [TmplInt(0 - 5), TmplInt(42)]) == Ok("42   "))
+
+    test.case("the length modifiers real format strings carry")
+    test.assert(tmplprintf.format("%lld", [TmplInt(7)]) == Ok("7"))
+    test.assert(tmplprintf.format("%zu", [TmplInt(7)]) == Ok("7"))
+    test.assert(tmplprintf.format("%Lf", [TmplFloat(1.5)]) == Ok("1.500000"))
+
+@test
+fn test_the_printf_refusals_and_the_checks_before_rendering() [io]
+    test.case("the count is checked before a byte is rendered")
+    match tmplprintf.format("%d %d", [TmplInt(1)])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplTooFewArguments(wanted, given) => test.assert(wanted == 2 and given == 1)
+                _                                  => test.assert(false)
+    test.assert(tmplprintf.format("%d", [TmplInt(1), TmplInt(2)])
+                == Err(TmplUnusedArguments(1, 2)))
+
+    test.case("and so is the value's kind, against the conversion")
+    match tmplprintf.format("%d", [TmplStr("x")])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplWrongValueKind(_, wanted, found) =>
+                    test.assert(wanted == "int" and found == "str")
+                _                                    => test.assert(false)
+    match tmplprintf.format("%s", [TmplInt(1)])
+        Ok(s)  => test.assert_eq_str(s, "1")
+        Err(_) => test.assert(false)
+    match tmplprintf.format("%f", [TmplBool(true)])
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a format string's own faults, caught at parse")
+    match tmplprintf.format("%n", [TmplInt(1)])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplWriteBackRefused(_) => test.assert(true)
+                _                       => test.assert(false)
+    match tmplprintf.format("%q", [])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplUnknownConversion(_, c) => test.assert(c == 113)
+                _                           => test.assert(false)
+    match tmplprintf.format("%", [])
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplTruncatedField(_) => test.assert(true)
+                _                     => test.assert(false)
+    match tmplprintf.format("%^d", [TmplInt(1)])
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and a format string from outside, which is what the check is for")
+    test.assert(not tmplprintf.is_safe_external("%n"))
+    test.assert(not tmplprintf.is_safe_external("%999999999d"))
+    test.assert(not tmplprintf.is_safe_external("%"))
+    test.assert(tmplprintf.is_safe_external("%-20s %10.2f"))
+
+@test
+fn test_the_printf_helpers_and_the_caller_s_buffer() [io]
+    let f = tmplprintf.parse("%d %s %.2f")!
+    let kinds = tmplprintf.argument_kinds(f)
+    test.assert(list.len(kinds) == 3)
+    test.assert(kinds[0] == TmplKindDec)
+    test.assert(kinds[1] == TmplKindStr)
+    test.assert(kinds[2] == TmplKindFixed)
+    test.assert(tmplprintf.arity_of(f) == 3)
+    test.assert(tmplprintf.arity_of(tmplprintf.parse("%*.*f")!) == 3)
+    test.assert(tmplprintf.arity_of(tmplprintf.parse("no fields")!) == 0)
+
+    let modified = tmplprintf.parse("%lld %d")!
+    test.assert(tmplprintf.has_length_modifier(modified, 0))
+    test.assert(not tmplprintf.has_length_modifier(modified, 1))
+
+    test.case("render into a buffer the caller owns")
+    let args = [TmplInt(1), TmplStr("x")]
+    let two = tmplprintf.parse("%d %s")!
+    test.assert(tmplprintf.render_len(two, args) == 3)
+    test.assert(list.len(tmplprintf.render_into(buffer(12), two, args)) == 3)
+    test.assert(list.len(tmplprintf.render_into(buffer(1), two, args)) == 1)
+    test.assert(list.len(tmplprintf.render_into([], two, args)) == 0)
+    test.assert(tmplprintf.render_len(two, [TmplInt(1)]) == 0 - 1)
+    test.assert(list.len(tmplprintf.render_into([], two, [TmplInt(1)])) == 0)
+
+    test.case("the device half, over the same field the host renderer builds")
+    var i = 0
+    var assembled = ""
+    let n = tmplprintf.int_len(42, 10, 6, 0, false)
+    while i < n
+        let b = tmplprintf.int_byte(i, 42, 10, 6, 1, 0, false, 32)
+        if b >= 0
+            assembled = assembled + str.from_byte(b)
+        i = i + 1
+    test.assert_eq_str(assembled, "    42")
+    test.assert(tmplprintf.int_len(42, 10, 2, 0, false) == 2)
+    test.assert(tmplprintf.int_len(42, 16, 4, 0, true) == 4)
+    test.assert(tmplprintf.int_byte(0, 42, 10, 6, 0, 0, false, 32) == 52)
+    test.assert(tmplprintf.int_byte(0 - 1, 42, 10, 6, 1, 0, false, 32) == 0 - 1)
+    test.assert(tmplprintf.int_byte(99, 42, 10, 6, 1, 0, false, 32) == 0 - 1)
+    test.assert(tmplprintf.str_field_len(5, 8, 3) == 8)
+    // The precision truncates the content and the width then pads the
+    // field: `printf("%8.3s", "hello")` is `     hel`, eight bytes.
+    test.assert(tmplprintf.str_field_len(9, 8, 3) == 8)
+    test.assert(tmplprintf.str_field_len(5, 2, 0 - 1) == 5)
+    test.assert(tmplprintf.str_field_index(0, 5, 8, 3, 0) == 0)
+    test.assert(tmplprintf.str_field_index(0, 5, 8, 3, 1) == 0 - 1)
+    // Index three is past the three bytes the content kept.
+    test.assert(tmplprintf.str_field_index(3, 5, 8, 3, 1) == 0 - 1)
+    test.assert(tmplprintf.str_field_index(9, 5, 8, 3, 1) == 0 - 1)
+
+// ── tmplpy: fields, paths and conversions ────────────────────────────
+
+@test
+fn test_every_python_field_renders() [io]
+    let ctx = tmplval.map_of([tmplval.pair("user", TmplStr("ada")),
+                              tmplval.pair("n", TmplInt(7)),
+                              tmplval.pair("pi", TmplFloat(3.14159)),
+                              tmplval.pair("items", tmplval.list_of([TmplStr("a")])),
+                              tmplval.pair("d", tmplval.map_of([tmplval.pair("one", TmplInt(1)),
+                                                                tmplval.pair("1", TmplStr("k"))]))])
+    test.case("a name is looked up in the context")
+    test.assert(tmplpy.format("hello {user}", [], ctx) == Ok("hello ada"))
+    test.assert(tmplpy.format("{n} and {pi:.2f}", [], ctx) == Ok("7 and 3.14"))
+    test.assert(tmplpy.format("{n:d}", [], ctx) == Ok("7"))
+    test.assert(tmplpy.format("{n:05d}", [], ctx) == Ok("00007"))
+    test.assert(tmplpy.format("{n:+d}", [], ctx) == Ok("+7"))
+    test.assert(tmplpy.format("{n:#x}", [], ctx) == Ok("0x7"))
+    test.assert(tmplpy.format("{n:^7d}|", [], ctx) == Ok("   7   |"))
+    test.assert(tmplpy.format("{n:e}", [], ctx) == Ok("7.000000e+00"))
+    test.assert(tmplpy.format("{n:g}", [], ctx) == Ok("7"))
+    test.assert(tmplpy.format("{n:.0%}", [], ctx) == Ok("700%"))
+    test.assert(tmplpy.format("{pi:%}", [], ctx) == Ok("314.159000%"))
+
+    test.case("a path walks with `.` and, for a subscript, the all-digits rule")
+    test.assert(tmplpy.format("{d.one}", [], ctx) == Ok("1"))
+    test.assert(tmplpy.format("{items[0]}", [], ctx) == Ok("a"))
+    test.assert(tmplpy.format("{d[one]}", [], ctx) == Ok("1"))
+    // A subscript of digits is an index and never a key, which is the
+    // one place this package differs from Python's own reading of
+    // `{d[1]}`: the value tree says which of the two it is, and the
+    // index of a map is not a key that happens to be spelled 1.
+    match tmplpy.format("{d[1]}", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplIndexOutOfRange(_, index, length) =>
+                    test.assert(index == 1 and length == 2)
+                _                                     => test.assert(false)
+
+    test.case("the conversion, which is about how the value is written")
+    test.assert(tmplpy.format("{user!s}", [], ctx) == Ok("ada"))
+    test.assert(tmplpy.format("{user!r}", [], ctx) == Ok("\"ada\""))
+    test.assert(tmplpy.format("{user!a}", [], ctx) == Ok("\"ada\""))
+    test.assert(tmplpy.format("{n!r}", [], ctx) == Ok("7"))
+
+    test.case("a positional argument, numbered or automatic")
+    test.assert(tmplpy.format("{} and {}", [TmplInt(1), TmplInt(2)], ctx) == Ok("1 and 2"))
+    test.assert(tmplpy.format("{1} then {0}", [TmplInt(1), TmplInt(2)], ctx) == Ok("2 then 1"))
+    test.assert(tmplpy.format("{0:.2f}", [TmplFloat(1.5)], ctx) == Ok("1.50"))
+
+    test.case("a doubled brace is a brace, and a text run is copied")
+    test.assert(tmplpy.format("{{literal}} {n}", [], ctx) == Ok("{literal} 7"))
+    test.assert(tmplpy.format("no fields", [], ctx) == Ok("no fields"))
+    test.assert(tmplpy.format("{n}{n}", [], ctx) == Ok("77"))
+
+    test.case("a count taken from an argument, one level of nesting")
+    // The value is read first and the count after it, which is
+    // CPython's own order: `"{:{}}".format(42, 6)` is the number
+    // forty-two in six columns, not the number six in forty-two.
+    let with_width = [TmplInt(42), TmplInt(6)]
+    test.assert(tmplpy.format("{:{}}", with_width, ctx) == Ok("    42"))
+    test.assert(tmplpy.format("{0:{1}}", with_width, ctx) == Ok("    42"))
+    let named_width = tmplval.with(ctx, "w", TmplInt(6))
+    test.assert(tmplpy.format("{:{w}}", [TmplInt(42)], named_width) == Ok("    42"))
+
+@test
+fn test_the_python_refusals_and_the_field_helpers() [io]
+    let ctx = tmplval.map_of([tmplval.pair("n", TmplInt(7))])
+    test.case("a name the context does not have, and an index past the end")
+    match tmplpy.format("{gone}", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplMissingKey(_, key) => test.assert(key == "gone")
+                _                      => test.assert(false)
+    let listed = tmplval.map_of([tmplval.pair("xs", tmplval.list_of([TmplInt(1)]))])
+    match tmplpy.format("{xs[4]}", [], listed)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplIndexOutOfRange(_, index, length) =>
+                    test.assert(index == 4 and length == 1)
+                _                                     => test.assert(false)
+    match tmplpy.format("{0}", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match tmplpy.format("{n:", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match tmplpy.format("{n!}", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match tmplpy.format("a} b", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    // Mixing automatic and manual numbering is the other thing
+    // CPython raises on, and it is refused here for the same reason:
+    // `{}` means the second argument only because of how many `{}`
+    // came before it.
+    match tmplpy.format("{} {0}", [TmplInt(1)], ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmplerr.is_format_fault(e))
+    match tmplpy.format("{0} {}", [TmplInt(1)], ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmplerr.is_format_fault(e))
+
+    test.case("the field syntax, read without rendering anything")
+    let f = tmplpy.parse_field("user.name!r:>8", 0)!
+    test.assert_eq_str(tmplpy.format_field(f), "{user.name!r:>8}")
+    test.assert(f.conversion == TmplConvRepr)
+    test.assert_eq_str(tmplpy.convert(TmplStr("a\"b"), TmplConvRepr), "\"a\\\"b\"")
+    test.assert_eq_str(tmplpy.convert(TmplStr("é"), TmplConvAscii), "\"\\u00e9\"")
+    test.assert_eq_str(tmplpy.convert(TmplInt(3), TmplConvNone), "3")
+    test.assert_eq_str(tmplpy.convert(TmplNone, TmplConvStr), "")
+
+    test.case("a path, the same way")
+    let steps = tmplpy.parse_path("a.b[2]", 0)!
+    test.assert(list.len(steps) == 3)
+    match tmplpy.parse_path("a.", 0)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("the counts, and which names a format mentions")
+    let numbered = tmplpy.parse("{0} {a} {a.b}")!
+    test.assert(tmplpy.field_count(numbered) == 3)
+    test.assert(not tmplpy.uses_automatic_numbering(numbered))
+    test.assert_eq(tmplpy.names_of(numbered), ["a"])
+    let auto = tmplpy.parse("{} {}")!
+    test.assert(tmplpy.uses_automatic_numbering(auto))
+    test.assert_eq(tmplpy.names_of(auto), [])
+    test.assert_eq(tmplpy.escape_literal("a{b}c"), "a{{b}}c")
+    test.assert_eq(tmplpy.escape_literal("a}b"), "a}}b")
+    test.assert_eq(tmplpy.escape_literal("plain"), "plain")
+    test.assert_eq_str(tmplpy.escape_literal("é"), "é")
+    // A newline needs no escaping in any of the three dialects, so the
+    // literal is copied as it stands: `escape_literal` is about the
+    // sigils, not about control bytes. The length is the assertion that
+    // tells a newline from a backslash and an `n`.
+    test.assert_eq_str(tmplpy.escape_literal("a\nb"), "a\nb")
+    test.assert(str.len(tmplpy.escape_literal("a\nb")) == 3)
+
+    test.case("a caller's own buffer, and a render's length before it")
+    let args = [TmplInt(1)]
+    let one = tmplpy.parse("{}!")!
+    test.assert(tmplpy.render_len(one, args, ctx) == 2)
+    test.assert(list.len(tmplpy.render_into(buffer(4), one, args, ctx)) == 2)
+    test.assert(list.len(tmplpy.render_into(buffer(1), one, args, ctx)) == 1)
+    test.assert(list.len(tmplpy.render_into([], tmplpy.parse("{gone}")!, args, ctx)) == 0)
+    test.assert(tmplpy.render_len(tmplpy.parse("{gone}")!, args, ctx) == 0 - 1)
+
+// ── tmplrust: fields, and the translation ────────────────────────────
+
+@test
+fn test_every_rust_field_renders() [io]
+    let ctx = tmplval.map_of([tmplval.pair("n", TmplInt(7)),
+                             tmplval.pair("pi", TmplFloat(3.14159)),
+                             tmplval.pair("s", TmplStr("hi"))])
+    test.assert(tmplrust.format("{} and {}", [TmplInt(1), TmplInt(2)], ctx) == Ok("1 and 2"))
+    test.assert(tmplrust.format("{0} {1}", [TmplInt(1), TmplInt(2)], ctx) == Ok("1 2"))
+    test.assert(tmplrust.format("{n}", [], ctx) == Ok("7"))
+    test.assert(tmplrust.format("{s:?}", [], ctx) == Ok("\"hi\""))
+    test.assert(tmplrust.format("{n:x}", [], ctx) == Ok("7"))
+    test.assert(tmplrust.format("{n:>5}", [], ctx) == Ok("    7"))
+    test.assert(tmplrust.format("{n:*^5}", [], ctx) == Ok("**7**"))
+    test.assert(tmplrust.format("{pi:.2}", [], ctx) == Ok("3.14"))
+    test.assert(tmplrust.format("{pi:e}", [], ctx) == Ok("3.141590e+00"))
+    test.assert(tmplrust.format("{s:.1}", [], ctx) == Ok("h"))
+    test.assert(tmplrust.format("{}", [TmplBool(true)], ctx) == Ok("true"))
+    test.assert(tmplrust.format("{{}}", [], ctx) == Ok("{}"))
+
+    test.case("a count taken from an argument, in Rust's own spelling")
+    // `w$` names a count by name, and the name is looked up in the
+    // same context the fields are.
+    let named = tmplval.with(ctx, "w", TmplInt(5))
+    test.assert(tmplrust.format("{:w$}", [TmplInt(42)], named) == Ok("   42"))
+    // `2$` names it by position.
+    test.assert(tmplrust.format("{:2$}", [TmplInt(9), TmplInt(9), TmplInt(3)], ctx)
+                == Ok("  9"))
+    // `{:.*}` is the one near miss: rustc reads it as the precision
+    // from the next argument, and this package reads a brace field's
+    // value before its counts, so the spec would mean something else.
+    test.assert(not tmplrust.is_translatable("{:.*}", TmplDialectRust, TmplDialectPrintf))
+    match tmplrust.format("{:.*}", [TmplInt(2), TmplFloat(3.14159)], ctx)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("the helpers over a parsed format")
+    let f = tmplrust.parse("{a} {0} {b:>4}")!
+    test.assert(tmplrust.field_count(f) == 3)
+    test.assert_eq(tmplrust.names_of(f), ["a", "b"])
+    test.assert_eq(tmplrust.escape_literal("a{b}"), "a{{b}}")
+    test.assert_eq_str(tmplrust.escape_literal("plain"), "plain")
+
+    test.case("a caller's own buffer, and a render's length before it")
+    let args = [TmplInt(1), TmplInt(2)]
+    let two = tmplrust.parse("{} {}")!
+    test.assert(tmplrust.render_len(two, args, ctx) == 3)
+    test.assert(list.len(tmplrust.render_into(buffer(4), two, args, ctx)) == 3)
+    test.assert(list.len(tmplrust.render_into(buffer(1), two, args, ctx)) == 1)
+    test.assert(list.len(tmplrust.render_into([], tmplrust.parse("{gone}")!, [], ctx)) == 0)
+    test.assert(tmplrust.render_len(tmplrust.parse("{gone}")!, [], ctx) == 0 - 1)
+    match tmplrust.format("{gone}", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplMissingKey(_, key) => test.assert(key == "gone")
+                _                      => test.assert(false)
+    match tmplrust.format("a}", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match tmplrust.format("{0}", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match tmplrust.format("{:q}", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match tmplrust.format("{a", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplUnbalancedBrace(_) => test.assert(true)
+                _                      => test.assert(false)
+
+@test
+fn test_the_translation_between_the_three_dialects() [io]
+    test.case("a spec that all three can spell, in every direction")
+    test.assert(tmplrust.translate("%-10s", TmplDialectPrintf, TmplDialectRust)
+                == Ok("{:<10}"))
+    // printf is a stream of typed conversions, so a field that says
+    // no kind has no spelling there: `{:<10}` is refused where
+    // `%-10s` is not, and the `s` is the letter a person would have
+    // had to write.
+    test.assert(not tmplrust.is_translatable("{:<10}", TmplDialectRust, TmplDialectPrintf))
+    test.assert(not tmplrust.is_translatable("{:<10}", TmplDialectPython, TmplDialectPrintf))
+    test.assert(tmplrust.translate("%-10s", TmplDialectPrintf, TmplDialectPython)
+                == Ok("{:<10s}"))
+    test.assert(tmplrust.translate("{:<10s}", TmplDialectPython, TmplDialectRust)
+                == Ok("{:<10}"))
+    // A letter-less field is letter-less in both brace dialects.
+    test.assert(tmplrust.translate("{:<10}", TmplDialectRust, TmplDialectPython)
+                == Ok("{:<10}"))
+
+    test.case("a translation with no spelling in the target is refused, not approximated")
+    test.assert(not tmplrust.is_translatable("{:,d}", TmplDialectPython, TmplDialectRust))
+    test.assert(not tmplrust.is_translatable("{:^7}", TmplDialectPython, TmplDialectPrintf))
+    test.assert(not tmplrust.is_translatable("{:.1%}", TmplDialectPython, TmplDialectRust))
+    test.assert(not tmplrust.is_translatable("{: d}", TmplDialectPython, TmplDialectRust))
+    test.assert(not tmplrust.is_translatable("{:c}", TmplDialectPython, TmplDialectRust))
+    test.assert(not tmplrust.is_translatable("{:g}", TmplDialectPython, TmplDialectRust))
+
+    test.case("and the refusal names the byte it is about")
+    match tmplrust.translate("{:,d}", TmplDialectPython, TmplDialectRust)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmplerr.is_format_fault(e))
+
+    test.case("the text around the fields is copied, and a literal brace stays literal")
+    test.assert(tmplrust.translate("a %d b", TmplDialectPrintf, TmplDialectRust)
+                == Ok("a {} b"))
+    test.assert(tmplrust.translate("a {{x}} b", TmplDialectPython, TmplDialectPrintf)
+                == Ok("a {x} b"))
+    // The field keeps the conversion printf gave it: `%d` is a
+    // decision about the radix, and a brace field that said nothing
+    // would print the value the way the value's own kind says.
+    test.assert(tmplrust.translate("a %d b", TmplDialectPrintf, TmplDialectPython)
+                == Ok("a {:d} b"))
+    test.assert(tmplrust.translate("100%%", TmplDialectPrintf, TmplDialectRust)
+                == Ok("100%"))
+
+    test.case("a dialect translated to itself is the string it started as")
+    test.assert(tmplrust.translate("%d", TmplDialectPrintf, TmplDialectPrintf) == Ok("%d"))
+    test.assert(tmplrust.is_translatable("%d", TmplDialectPrintf, TmplDialectPrintf))
+
+    test.case("a named field has no printf conversion, so that direction is refused")
+    test.assert(not tmplrust.is_translatable("{a}", TmplDialectPython, TmplDialectPrintf))
+    test.assert(not tmplrust.is_translatable("{0}", TmplDialectPython, TmplDialectPrintf))
+    test.assert(not tmplrust.is_translatable("{:}", TmplDialectPython, TmplDialectPrintf))
+
+    test.case("the specs of a string, without rendering it")
+    let specs = tmplrust.specs_of("%d %-5.2f", TmplDialectPrintf)!
+    test.assert(list.len(specs) == 2)
+    test.assert(specs[0].kind == TmplKindDec)
+    test.assert(specs[1].kind == TmplKindFixed)
+    test.assert(list.len(tmplrust.specs_of("{:>3} {}", TmplDialectPython)!) == 2)
+    match tmplrust.specs_of("%q", TmplDialectPrintf)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+// ── tmplval: the writers and the tree's own edits ────────────────────
+
+@test
+fn test_the_value_tree_writes_itself_back_out() [io]
+    test.case("a string under the debug conversion writes its own escapes")
+    test.assert(tmplval.as_debug(TmplStr("a\\b")) == "\"a\\\\b\"")
+    test.assert(tmplval.as_debug(TmplStr("a\nb")) == "\"a\\nb\"")
+    test.assert(tmplval.as_debug(TmplStr("a\tb")) == "\"a\\tb\"")
+    test.assert(tmplval.as_debug(TmplStr("a\rb")) == "\"a\\rb\"")
+    test.assert(tmplval.as_debug(TmplStr("a\"b")) == "\"a\\\"b\"")
+    test.assert(tmplval.as_debug(TmplNone) == "none")
+
+    test.case("a map of two entries separates them, and a replaced key keeps its place")
+    let m = tmplval.map_of([tmplval.pair("a", TmplInt(1)),
+                            tmplval.pair("b", TmplInt(2)),
+                            tmplval.pair("a", TmplInt(3))])
+    test.assert(tmplval.as_text(m) == "{a: 3, b: 2}")
+    test.assert(tmplval.as_debug(m) == "{a: 3, b: 2}")
+    test.assert_eq(tmplval.keys(m), ["a", "b"])
+    test.assert(tmplval.as_text(tmplval.with(m, "b", TmplStr("x"))) == "{a: 3, b: x}")
+    test.assert(tmplval.as_text(tmplval.with(m, "c", TmplInt(4))) == "{a: 3, b: 2, c: 4}")
+    test.assert(tmplval.as_text(tmplval.with(TmplInt(0), "k", TmplInt(1))) == "{k: 1}")
+
+    test.case("a float and a false are written as their own text")
+    test.assert(tmplval.as_text(TmplFloat(1.5)) == "1.5")
+    test.assert(tmplval.as_debug(TmplFloat(2.5)) == "2.5")
+    test.assert(tmplval.as_debug(TmplBool(false)) == "false")
+    test.assert(tmplval.as_debug(TmplList([TmplStr("a"), TmplBool(false)])) == "[\"a\", false]")
+
+// ── tmplsub: the escapes and the bounds a render can hit ─────────────
+
+@test
+fn test_the_substitution_escapes_and_the_last_bound() [io]
+    let ctx = tmplval.map_of([tmplval.pair("name", TmplStr("ada"))])
+    let empty = tmplval.map_of([])
+    let braces = TmplPolicy { syntax: TmplSyntaxBrace, escape: TmplEscapeBackslash,
+                              missing: TmplMissingRefuse, allow_bare: false, max_output: 0 }
+    test.case("the closing mark is escapable too, not only the opening one")
+    test.assert(tmplsub.substitute("a\\}}b", ctx, braces) == Ok("a}}b"))
+    test.assert(tmplsub.substitute("a\\{{b", ctx, braces) == Ok("a{{b"))
+
+    test.case("an opening mark with no closing one is refused where it stands")
+    match tmplsub.parse("{{a", braces)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplUnbalancedBrace(at) => test.assert(at == 0)
+                _                       => test.assert(false)
+
+    test.case("a kept field is written back in the syntax it was written in")
+    let kept_braces = TmplPolicy { syntax: TmplSyntaxBrace, escape: TmplEscapeDouble,
+                                   missing: TmplMissingKeep, allow_bare: false, max_output: 0 }
+    test.assert(tmplsub.substitute("a{{gone}}b", empty, kept_braces) == Ok("a{{gone}}b"))
+    let single = TmplPolicy { syntax: TmplSyntaxSingleBrace, escape: TmplEscapeDouble,
+                              missing: TmplMissingKeep, allow_bare: false, max_output: 0 }
+    test.assert(tmplsub.substitute("a{gone}b", empty, single) == Ok("a{gone}b"))
+
+    test.case("a literal long enough to pass the bound on its own is refused")
+    let tight = TmplPolicy { syntax: TmplSyntaxDollar, escape: TmplEscapeDouble,
+                             missing: TmplMissingRefuse, allow_bare: true, max_output: 1 }
+    match tmplsub.parse("v=\${name}", tight)
+        Ok(t)  =>
+            match tmplsub.render(t, ctx)
+                Ok(_)  => test.assert(false)
+                Err(e) =>
+                    match e
+                        TmplBadCount(_, limit) => test.assert(limit == 1)
+                        _                      => test.assert(false)
+        Err(_) => test.assert(false)
+
+    test.case("a render whose value is missing has no length either")
+    let refuse = TmplPolicy { syntax: TmplSyntaxDollar, escape: TmplEscapeDouble,
+                              missing: TmplMissingRefuse, allow_bare: true, max_output: 0 }
+    let gone = tmplsub.parse("n=\${gone}", refuse)!
+    test.assert(tmplsub.render_len(gone, empty) == 0 - 1)
+    test.assert(tmplsub.render_len(gone, ctx) == 0 - 1)
+
+// ── tmplprintf: the modifier walk and the device byte algebra ────────
+
+@test
+fn test_the_printf_modifier_walk_and_the_device_bytes() [io]
+    test.case("a modifier is found past every part that can precede it")
+    let forms = ["%lld", "%-lld", "%*lld", "%5lld", "%.3lld", "%.*lld"]
+    for i in 0..list.len(forms)
+        match tmplprintf.parse(forms[i])
+            Err(_) => test.assert(false)
+            Ok(f)  => test.assert(tmplprintf.has_length_modifier(f, 0))
+
+    test.case("and the index is checked before the walk is made")
+    let f = tmplprintf.parse("%lld")!
+    test.assert(not tmplprintf.has_length_modifier(f, 0 - 1))
+    test.assert(not tmplprintf.has_length_modifier(f, 99))
+
+    test.case("the field length, at each radix the device half knows")
+    test.assert(tmplprintf.int_len(42, 2, 0, 0, false) == 6)
+    test.assert(tmplprintf.int_len(8, 8, 0, 0, false) == 2)
+    test.assert(tmplprintf.int_len(255, 16, 0, 0, false) == 2)
+    test.assert(tmplprintf.int_len(42, 10, 6, 0, false) == 6)
+    test.assert(tmplprintf.int_len(42, 10, 0, 0, true) == 2)
+    test.assert(tmplprintf.int_len(0 - 42, 10, 0, 0, false) == 3)
+
+    test.case("the alternate prefix, byte by byte")
+    test.assert(tmplprintf.int_byte(0, 255, 16, 0, 0, 0, true, 32) == 48)
+    test.assert(tmplprintf.int_byte(1, 255, 16, 0, 0, 0, true, 32) == 120)
+    test.assert(tmplprintf.int_byte(2, 255, 16, 0, 0, 0, true, 32) == 102)
+    test.assert(tmplprintf.int_byte(1, 8, 8, 0, 0, 0, true, 32) == 111)
+    test.assert(tmplprintf.int_byte(1, 5, 2, 0, 0, 0, true, 32) == 98)
+
+    test.case("the sign, and the fill that goes between it and the digits")
+    test.assert(tmplprintf.int_byte(0, 0 - 42, 10, 8, 3, 0, false, 48) == 45)
+    test.assert(tmplprintf.int_byte(1, 0 - 42, 10, 8, 3, 0, false, 48) == 48)
+    test.assert(tmplprintf.int_byte(5, 0 - 42, 10, 8, 3, 0, false, 48) == 48)
+    test.assert(tmplprintf.int_byte(6, 0 - 42, 10, 8, 3, 0, false, 48) == 52)
+    test.assert(tmplprintf.int_byte(7, 0 - 42, 10, 8, 3, 0, false, 48) == 50)
+    test.assert(tmplprintf.int_byte(8, 0 - 42, 10, 8, 3, 0, false, 48) == 0 - 1)
+
+    test.case("and the same bytes, rendered, agree with the string half")
+    test.assert(tmplprintf.format("%08d", [TmplInt(0 - 42)]) == Ok("-0000042"))
+    test.assert(tmplprintf.format("%#x", [TmplInt(255)]) == Ok("0xff"))
+    test.assert(tmplprintf.format("%#o", [TmplInt(8)]) == Ok("0o10"))
+    test.assert(tmplprintf.format("%#b", [TmplInt(5)]) == Ok("0b101"))
+
+// ── tmplspec: the general forms, the counts and the two printers ─────
+
+@test
+fn test_the_general_forms_and_the_alternate_point() [io]
+    test.case("%#g keeps a point even where the count of decimals is none")
+    // C and Python both answer `100000.`: the alternate form is a
+    // promise that the value is a float, and `100000` does not keep it.
+    test.assert(tmplprintf.format("%#g", [TmplFloat(100000.0)]) == Ok("100000."))
+    test.assert(tmplprintf.format("%#g", [TmplFloat(1.5)]) == Ok("1.50000"))
+    test.assert(tmplprintf.format("%#g", [TmplFloat(100.0)]) == Ok("100.000"))
+    test.assert(tmplprintf.format("%#.0f", [TmplFloat(2.0)]) == Ok("2."))
+
+    test.case("and in the scientific range, where the zeros are the point")
+    test.assert(tmplprintf.format("%#g", [TmplFloat(0.00001)]) == Ok("1.00000e-05"))
+    test.assert(tmplprintf.format("%#G", [TmplFloat(0.00001)]) == Ok("1.00000E-05"))
+
+    test.case("without the flag `%g` is the shorter of the two, zeros dropped")
+    test.assert(tmplprintf.format("%g", [TmplFloat(100000.0)]) == Ok("100000"))
+    test.assert(tmplprintf.format("%.0g", [TmplFloat(5.0)]) == Ok("5"))
+
+    test.case("a whole number with no alternate form has no point to keep")
+    test.assert(tmplprintf.format("%.0f", [TmplFloat(2.0)]) == Ok("2"))
+
+@test
+fn test_the_exponent_walk_and_its_carry() [io]
+    test.case("a value below one is scaled up until it has a digit before the point")
+    test.assert(tmplprintf.format("%e", [TmplFloat(0.0001)]) == Ok("1.000000e-04"))
+    test.assert(tmplprintf.format("%E", [TmplFloat(0.0001)]) == Ok("1.000000E-04"))
+
+    test.case("and a mantissa that rounds up to ten carries into the exponent")
+    test.assert(tmplprintf.format("%.1e", [TmplFloat(9.99)]) == Ok("1.0e+01"))
+    test.assert(tmplprintf.format("%.0e", [TmplFloat(9.9)]) == Ok("1e+01"))
+
+    test.case("a decimal conversion's alternate form is nothing at all")
+    test.assert(tmplprintf.format("%#d", [TmplInt(42)]) == Ok("42"))
+    test.assert(tmplprintf.format("%#d", [TmplInt(0 - 42)]) == Ok("-42"))
+
+@test
+fn test_the_grouping_separator_and_the_float_default() [io]
+    let ctx = tmplval.map_of([])
+    test.case("a separator every three digits from the right, sign excluded")
+    test.assert(tmplpy.format("{:,d}", [TmplInt(1234567)], ctx) == Ok("1,234,567"))
+    test.assert(tmplpy.format("{:,d}", [TmplInt(42)], ctx) == Ok("42"))
+    test.assert(tmplpy.format("{:,d}", [TmplInt(0 - 1234567)], ctx) == Ok("-1,234,567"))
+    test.assert(tmplpy.format("{:,d}", [TmplInt(1234567890)], ctx) == Ok("1,234,567,890"))
+    test.assert(tmplpy.format("{:_d}", [TmplInt(1234567)], ctx) == Ok("1_234_567"))
+
+    test.case("and it prints back as the byte that wrote it")
+    test.assert(tmplspec.format_spec(tmplspec.parse_spec(",d", TmplDialectPython, 0)!,
+                                     TmplDialectPython) == ",d")
+
+    test.case("a float with no spec at all is the float's own shortest text")
+    // The one place a float does not go through the decimal arithmetic:
+    // `{}` of a float is `str.from_float`, in both brace dialects.
+    test.assert(tmplpy.format("{}", [TmplFloat(1.5)], ctx) == Ok("1.5"))
+    test.assert(tmplrust.format("{}", [TmplFloat(1.5)], ctx) == Ok("1.5"))
+
+@test
+fn test_the_spec_printer_and_the_count_sources() [io]
+    test.case("a sign flag prints back as itself, in C's dialect")
+    test.assert(tmplspec.format_spec(tmplspec.parse_spec("+d", TmplDialectPrintf, 0)!,
+                                     TmplDialectPrintf) == "+d")
+    test.assert(tmplspec.format_spec(tmplspec.parse_spec(" d", TmplDialectPrintf, 0)!,
+                                     TmplDialectPrintf) == " d")
+
+    test.case("the alternate form and the per-cent conversion, in Python's")
+    test.assert(tmplspec.format_spec(tmplspec.parse_spec("#x", TmplDialectPython, 0)!,
+                                     TmplDialectPython) == "#x")
+    test.assert(tmplspec.format_spec(tmplspec.parse_spec("%", TmplDialectPython, 0)!,
+                                     TmplDialectPython) == "%")
+
+    test.case("`=` pads after the sign, and is the one byte Rust has no spelling for")
+    let after = tmplspec.parse_spec("=5d", TmplDialectPython, 0)!
+    test.assert(tmplspec.format_spec(after, TmplDialectPython) == "=5d")
+    test.assert(list.len(tmplspec.check_for(after, TmplDialectRust)) == 1)
+    test.assert(tmplpy.format("{:=5d}", [TmplInt(42)], tmplval.map_of([])) == Ok("   42"))
+
+    test.case("the explicit minus sign, which is the default written out")
+    test.assert(tmplpy.format("{:-5d}", [TmplInt(42)], tmplval.map_of([])) == Ok("   42"))
+    test.assert(tmplpy.format("{:-d}", [TmplInt(0 - 42)], tmplval.map_of([])) == Ok("-42"))
+
+    test.case("`E` is Python's upper exponent")
+    test.assert(tmplspec.format_spec(tmplspec.parse_spec("E", TmplDialectPython, 0)!,
+                                     TmplDialectPython) == "E")
+
+    test.case("a count from an argument, in both spellings")
+    // `5$x` rather than `5$d`, because Rust has no `d`: the letter a
+    // dialect spells is the letter it parses, which is the whole point
+    // of the two tables being one.
+    let from_arg = tmplspec.parse_spec("5\$x", TmplDialectRust, 0)!
+    test.assert(tmplspec.format_spec(from_arg, TmplDialectRust) == "5\$x")
+    test.assert(tmplspec.format_spec(from_arg, TmplDialectPython) == "{5}x")
+    // A count that names an argument has no C spelling: `%*d` takes the
+    // next one, which is a different argument.
+    test.assert(list.len(tmplspec.check_for(from_arg, TmplDialectPrintf)) == 1)
+
+    test.case("the one count whose name is empty, which a bare `$` is")
+    let bare = tmplspec.parse_spec("$", TmplDialectRust, 0)!
+    test.assert(tmplspec.format_spec(bare, TmplDialectRust) == "$")
+
+    test.case("a count past the limit is refused with the limit in the refusal")
+    match tmplspec.parse_spec(".9999999f", TmplDialectPrintf, 0)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplBadCount(_, limit) => test.assert(limit == 1000000)
+                _                      => test.assert(false)
+    match tmplspec.parse_spec("99999999d", TmplDialectPython, 0)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplBadCount(_, limit) => test.assert(limit == 1000000)
+                _                      => test.assert(false)
+    match tmplspec.parse_spec(".99999999d", TmplDialectPython, 0)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplBadCount(_, limit) => test.assert(limit == 1000000)
+                _                      => test.assert(false)
+
+// ── tmplpy: the field heads, the missing counts and the ASCII form ───
+
+@test
+fn test_the_python_missing_paths_and_the_field_heads() [io]
+    let ctx = tmplval.map_of([])
+    test.case("an automatic field with nothing left in the arguments")
+    match tmplpy.format("{}", [], ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplMissingArgument(_, index) => test.assert(index == 0)
+                _                             => test.assert(false)
+
+    test.case("a count from the next argument, which the call did not give")
+    match tmplpy.format("{:{}}", [TmplInt(1)], ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplMissingArgument(_, index) => test.assert(index == 1)
+                _                             => test.assert(false)
+
+    test.case("a count from a numbered argument, and from a name the context lacks")
+    match tmplpy.format("{:{5}}", [TmplInt(1)], ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplMissingArgument(_, index) => test.assert(index == 5)
+                _                             => test.assert(false)
+    match tmplpy.format("{:{w}}", [TmplInt(1)], ctx)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplMissingKey(_, name) => test.assert(name == "w")
+                _                       => test.assert(false)
+
+    test.case("a field printed back out keeps its source, path and conversion")
+    test.assert(tmplpy.format_field(tmplpy.parse_field("0.name", 0)!) == "{0.name}")
+    test.assert(tmplpy.format_field(tmplpy.parse_field("a[0]", 0)!) == "{a[0]}")
+    test.assert(tmplpy.format_field(tmplpy.parse_field("a[k]", 0)!) == "{a[k]}")
+    // A brace inside a subscript is not a nested field: the scan counts
+    // braces so that the `:` of `{a[{w}]:>4}` is the spec's and not the
+    // key's.
+    test.assert(tmplpy.format_field(tmplpy.parse_field("a[{w}]", 0)!) == "{a[{w}]}")
+    test.assert(tmplpy.format_field(tmplpy.parse_field("n!s", 0)!) == "{n!s}")
+    test.assert(tmplpy.format_field(tmplpy.parse_field("n!a", 0)!) == "{n!a}")
+    test.assert(tmplpy.format_field(tmplpy.parse_field("n!r:>6", 0)!) == "{n!r:>6}")
+
+    test.case("a path with no name to start it, and a byte that is neither")
+    match tmplpy.parse_path("", 0)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplBadFieldPath(at) => test.assert(at == 0)
+                _                    => test.assert(false)
+    match tmplpy.parse_path("a-b", 3)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplBadFieldPath(at) => test.assert(at == 4)
+                _                    => test.assert(false)
+
+    test.case("!a escapes both of the codepoint widths Python has")
+    test.assert(tmplpy.convert(TmplStr("\u{20ac}"), TmplConvAscii) == "\"\\u20ac\"")
+    test.assert(tmplpy.convert(TmplStr("\u{1f600}"), TmplConvAscii) == "\"\\U0001f600\"")
+    test.assert(tmplpy.convert(TmplStr("ada"), TmplConvAscii) == "\"ada\"")
+
+// ── tmplrust: the renderer, the refusals and the translations ────────
+
+@test
+fn test_the_rust_renderer_and_the_translations() [io]
+    let none = tmplval.map_of([])
+    test.case("a literal brace, and text on both sides of a field")
+    test.assert(tmplrust.format("a{{b", [], none) == Ok("a{b"))
+    test.assert(tmplrust.format("a}}b", [], none) == Ok("a}b"))
+    test.assert(tmplrust.format("x{}y", [TmplInt(1)], none) == Ok("x1y"))
+
+    test.case("a field with no argument, and a count from the next one")
+    match tmplrust.format("{}", [], none)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplMissingArgument(_, index) => test.assert(index == 0)
+                _                             => test.assert(false)
+    // And the count from the next argument is the one thing a Rust
+    // spec cannot hold, in either spelling: this dialect has no `.*`,
+    // which is why `check_for` refuses to hand a translation one.
+    test.assert(tmplrust.format("{:.*}", [TmplFloat(1.5), TmplInt(2)], none)
+                == Err(TmplUnknownConversion(2, 42)))
+    test.assert(tmplrust.translate("{:.*}", TmplDialectRust, TmplDialectPrintf)
+                == Err(TmplUnknownConversion(2, 42)))
+
+    test.case("a count from a name the context does not have")
+    match tmplrust.format("{:w$}", [TmplInt(1)], none)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplMissingKey(_, name) => test.assert(name == "w")
+                _                       => test.assert(false)
+
+    test.case("a head that is not a name")
+    match tmplrust.format("{a-b}", [], none)
+        Ok(_)  => test.assert(false)
+        Err(e) =>
+            match e
+                TmplBadFieldPath(at) => test.assert(at == 1)
+                _                    => test.assert(false)
+
+    test.case("a name mentioned twice is listed once")
+    test.assert(tmplrust.names_of(tmplrust.parse("{a} {a}")!) == ["a"])
+
+    test.case("a head prints back, numbered or named")
+    test.assert(tmplrust.translate("{0}", TmplDialectRust, TmplDialectPython) == Ok("{0}"))
+    test.assert(tmplrust.translate("{name}", TmplDialectRust, TmplDialectPython)
+                == Ok("{name}"))
+    test.assert(tmplrust.translate("{}", TmplDialectRust, TmplDialectPython) == Ok("{}"))
+
+    test.case("the text around a field, in both directions")
+    test.assert(tmplrust.translate("a{}b", TmplDialectPython, TmplDialectRust) == Ok("a{}b"))
+    test.assert(tmplrust.translate("a{}b", TmplDialectRust, TmplDialectPython) == Ok("a{}b"))
+
+    test.case("and to C, where a `%` conversion is what a bare field becomes")
+    test.assert(tmplrust.translate("{}", TmplDialectRust, TmplDialectPrintf)
+                == Err(TmplBadFlag(0, 115)))
+    test.assert(tmplrust.translate("{:d}", TmplDialectPython, TmplDialectPrintf)
+                == Ok("%d"))
+    test.assert(tmplrust.translate("x{:d}y", TmplDialectPython, TmplDialectPrintf)
+                == Ok("x%dy"))
+    test.assert(tmplrust.translate("x{:x}y", TmplDialectRust, TmplDialectPrintf)
+                == Ok("x%xy"))
+
+    test.case("the debug form, which is Rust's `?` and no C conversion at all")
+    test.assert(tmplrust.translate("{:?}", TmplDialectRust, TmplDialectPrintf)
+                == Err(TmplBadFlag(0 - 1, 63)))
+
+    test.case("a field that names, walks or converts has no printf conversion")
+    test.assert(tmplrust.translate("{!r}", TmplDialectPython, TmplDialectPrintf)
+                == Err(TmplBadFlag(0, 114)))
+    test.assert(tmplrust.translate("{a.x}", TmplDialectPython, TmplDialectPrintf)
+                == Err(TmplBadFlag(0, 91)))
+    test.assert(tmplrust.translate("{!r}", TmplDialectPython, TmplDialectRust)
+                == Err(TmplBadFlag(0, 114)))
+
+@test
+fn test_the_scan_edges_a_near_miss_would_hide() [io]
+    test.case("an exponent past nine keeps its two digits and gains no third")
+    test.assert(tmplprintf.format("%e", [TmplFloat(10000000000.0)]) == Ok("1.000000e+10"))
+    test.assert(tmplprintf.format("%e", [TmplFloat(0.0000000001)]) == Ok("1.000000e-10"))
+    test.assert(tmplprintf.format("%e", [TmplFloat(100000000000000000000.0)])
+                == Ok("1.000000e+20"))
+
+    test.case("a count of zero significant digits is one, not three")
+    test.assert(tmplprintf.format("%.0g", [TmplFloat(1.5)]) == Ok("2"))
+    test.assert(tmplprintf.format("%.1g", [TmplFloat(1.25)]) == Ok("1"))
+
+    test.case("a colon is not a digit, so no count can swallow one")
+    test.assert(tmplpy.format("{:1:d}", [TmplInt(42)], tmplval.map_of([]))
+                == Err(TmplUnknownConversion(2, 58)))
+    test.assert(tmplpy.format("{:.1:d}", [TmplFloat(1.5)], tmplval.map_of([]))
+                == Err(TmplUnknownConversion(3, 58)))
+
+    test.case("the odd byte of a centred field goes to the right of it")
+    test.assert(tmplpy.format("{:^5d}", [TmplInt(42)], tmplval.map_of([])) == Ok(" 42  "))
+    test.assert(tmplpy.format("{:*^6d}", [TmplInt(42)], tmplval.map_of([])) == Ok("**42**"))
+
+@test
+fn test_the_brace_policy_and_the_marks_that_are_only_text() [io]
+    let ctx = tmplval.map_of([tmplval.pair("name", TmplStr("ada"))])
+
+    test.case("a lone mark on either side is text, not a field")
+    test.assert(tmplsub.substitute("a{b", ctx, tmplsub.brace_policy()) == Ok("a{b"))
+    test.assert(tmplsub.substitute("a}b", ctx, tmplsub.brace_policy()) == Ok("a}b"))
+    test.assert(tmplsub.substitute("{", ctx, tmplsub.brace_policy()) == Ok("{"))
+
+    test.case("the doubled pair is how a template writes one of each")
+    test.assert(tmplsub.substitute("{{{{", ctx, tmplsub.brace_policy()) == Ok("{{"))
+
+    test.case("the name between the marks is trimmed")
+    test.assert(tmplsub.substitute("{{ name }}", ctx, tmplsub.brace_policy()) == Ok("ada"))
+
+    test.case("and three marks open a field whose name starts with one")
+    test.assert(tmplsub.substitute("{{{name}}", ctx, tmplsub.brace_policy())
+                == Err(TmplBadFieldPath(0)))
+    test.assert(tmplsub.substitute("{{name", ctx, tmplsub.brace_policy())
+                == Err(TmplUnbalancedBrace(0)))
+
+    test.case("the dollar policy's own two marks, doubled and alone")
+    test.assert(tmplsub.substitute("a\$\$b", ctx, tmplsub.default_policy()) == Ok("a\$b"))
+    test.assert(tmplsub.substitute("a\$", ctx, tmplsub.default_policy())
+                == Err(TmplTruncatedField(1)))
+
+@test
+fn test_the_device_prefix_is_withheld_from_a_zero() [io]
+    test.case("a zero has no alternate prefix, so its field is one byte wide")
+    test.assert(tmplprintf.int_len(0, 16, 0, 0, true) == 1)
+    test.assert(tmplprintf.int_len(0, 10, 0, 0, true) == 1)
+    test.assert(tmplprintf.int_len(0, 2, 0, 0, true) == 1)
+
+    test.case("and its one byte is the digit, not a `0` from the prefix")
+    test.assert(tmplprintf.int_byte(0, 0, 16, 0, 0, 0, true, 32) == 48)
+    test.assert(tmplprintf.int_byte(1, 0, 16, 0, 0, 0, true, 32) == 0 - 1)
+
+    test.case("while a non-zero keeps the two bytes, in the order the prefix writes")
+    test.assert(tmplprintf.int_len(255, 16, 0, 0, true) == 4)
+    test.assert(tmplprintf.int_byte(0, 255, 16, 0, 0, 0, true, 32) == 48)
+    test.assert(tmplprintf.int_byte(1, 255, 16, 0, 0, 0, true, 32) == 120)
+    test.assert(tmplprintf.int_byte(2, 255, 16, 0, 0, 0, true, 32) == 102)
+    test.assert(tmplprintf.int_byte(3, 255, 16, 0, 0, 0, true, 32) == 102)
