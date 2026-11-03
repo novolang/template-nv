@@ -5,11 +5,13 @@ All notable changes to template-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
-## Unreleased
+## 0.1.0 — 2026-11-03
 
 ### Changed
 
 - Internal: ladders rewritten as `match`, ASCII codes written as character literals, errors propagated with `!`, and the field, count and type-letter lookups answer an optional instead of -1. The `-1` that public functions answer for no value is unchanged.
+
+This release requires novo 0.23.0 or later.
 
 ## 0.1.0 — 2026-10-13
 
@@ -70,6 +72,14 @@ the device half for a Cortex-M4. `stability` moves from `draft` to
 - **The argument count is checked before a byte is rendered**, and
   `%n` is refused by name. C does neither, and both are the shape of
   the bug class this package exists to not have.
+
+## 0.0.5 — 2026-10-28
+
+The dependency requirement is raised: `numfmt-nv` from ^0.1.1 to ^0.2.1.  The newest version of each builds with no migration warning under the 0.22.0 compiler, and the older one drew E2050, E2052 or E2055 warnings into this package's build.  No signature and no behaviour changed.
+
+## 0.0.4 — 2026-10-25
+
+A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
 
 ## 0.0.3 — 2026-09-25
 
