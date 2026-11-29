@@ -68,10 +68,6 @@ pub struct TmplRustFormat
 // ── the private half ─────────────────────────────────────────────────
 
 @tier(app)
-fn is_name_byte(c: Int) -> Bool
-    c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_' or c >= '0' and c <= '9'
-
-@tier(app)
 fn all_digits(s: Str) -> Bool
     if str.len(s) == 0
         // cov: skip — the only caller returns early for an empty head before asking.
@@ -101,7 +97,7 @@ fn head_source(head: Str, at: Int) -> Result<tmplval.TmplSource, tmplerr.TmplErr
         return Ok(tmplval.TmplSourceNext)
     var i = 0
     while i < str.len(head)
-        if not is_name_byte(str.byte_at_or(head, i, 0))
+        if not ascii.is_ident(str.byte_at_or(head, i, 0))
             return Err(TmplBadFieldPath(at))
         i = i + 1
     if all_digits(head)

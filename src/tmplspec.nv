@@ -247,24 +247,12 @@ fn align_for(s: TmplSpec, numeric: Bool) -> TmplAlign
         other            => other
 
 @tier(app)
-fn is_digit_byte(c: Int) -> Bool
-    c >= '0' and c <= '9'
-
-@tier(app)
-fn is_ident_start(c: Int) -> Bool
-    c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_'
-
-@tier(app)
-fn is_ident_byte(c: Int) -> Bool
-    is_ident_start(c) or is_digit_byte(c)
-
-@tier(app)
 fn all_digits(s: Str) -> Bool
     if str.len(s) == 0
         return false
     var i = 0
     while i < str.len(s)
-        if not is_digit_byte(str.byte_at_or(s, i, 0))
+        if not ascii.is_digit(str.byte_at_or(s, i, 0))
             return false
         i = i + 1
     true
@@ -627,7 +615,7 @@ fn parse_printf_spec(text: Str, at: Int) -> Result<TmplSpec, tmplerr.TmplError>
     else
         var w = 0
         var any = false
-        while i < n and is_digit_byte(str.byte_at_or(text, i, 0))
+        while i < n and ascii.is_digit(str.byte_at_or(text, i, 0))
             w = w * 10 + (str.byte_at_or(text, i, 0) - '0')
             any = true
             i = i + 1
@@ -642,7 +630,7 @@ fn parse_printf_spec(text: Str, at: Int) -> Result<TmplSpec, tmplerr.TmplError>
             i = i + 1
         else
             var p = 0
-            while i < n and is_digit_byte(str.byte_at_or(text, i, 0))
+            while i < n and ascii.is_digit(str.byte_at_or(text, i, 0))
                 p = p * 10 + (str.byte_at_or(text, i, 0) - '0')
                 i = i + 1
             if p > COUNT_LIMIT
@@ -763,7 +751,7 @@ fn parse_int(s: Str) -> Int
 fn named_count_end(text: Str, from: Int) -> ?Int
     var j = from
     let n = str.len(text)
-    while j < n and is_ident_byte(str.byte_at_or(text, j, 0))
+    while j < n and ascii.is_ident(str.byte_at_or(text, j, 0))
         j = j + 1
     if j < n and str.byte_at_or(text, j, 0) == '$'
         return Some(j)
@@ -835,7 +823,7 @@ fn parse_braced_spec(text: Str, at: Int, rust: Bool) -> Result<TmplSpec, tmplerr
         i = r.next
     else
         var w = 0
-        while i < n and is_digit_byte(str.byte_at_or(text, i, 0))
+        while i < n and ascii.is_digit(str.byte_at_or(text, i, 0))
             w = w * 10 + (str.byte_at_or(text, i, 0) - '0')
             i = i + 1
         if w > COUNT_LIMIT
@@ -858,7 +846,7 @@ fn parse_braced_spec(text: Str, at: Int, rust: Bool) -> Result<TmplSpec, tmplerr
             i = r.next
         else
             var p = 0
-            while i < n and is_digit_byte(str.byte_at_or(text, i, 0))
+            while i < n and ascii.is_digit(str.byte_at_or(text, i, 0))
                 p = p * 10 + (str.byte_at_or(text, i, 0) - '0')
                 i = i + 1
             if p > COUNT_LIMIT

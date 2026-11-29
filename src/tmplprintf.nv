@@ -81,14 +81,14 @@ fn spec_end(format: Str, from: Int) -> Int
     if i < n and str.byte_at_or(format, i, 0) == '*'
         i = i + 1
     else
-        while i < n and tmplspec.is_digit_byte(str.byte_at_or(format, i, 0))
+        while i < n and ascii.is_digit(str.byte_at_or(format, i, 0))
             i = i + 1
     if i < n and str.byte_at_or(format, i, 0) == '.'
         i = i + 1
         if i < n and str.byte_at_or(format, i, 0) == '*'
             i = i + 1
         else
-            while i < n and tmplspec.is_digit_byte(str.byte_at_or(format, i, 0))
+            while i < n and ascii.is_digit(str.byte_at_or(format, i, 0))
                 i = i + 1
     while i < n and tmplspec.is_length_modifier(str.byte_at_or(format, i, 0))
         i = i + 1
@@ -116,14 +116,14 @@ fn modifier_at(source: Str, at: Int) -> Bool
     if i < n and str.byte_at_or(source, i, 0) == '*'
         i = i + 1
     else
-        while i < n and tmplspec.is_digit_byte(str.byte_at_or(source, i, 0))
+        while i < n and ascii.is_digit(str.byte_at_or(source, i, 0))
             i = i + 1
     if i < n and str.byte_at_or(source, i, 0) == '.'
         i = i + 1
         if i < n and str.byte_at_or(source, i, 0) == '*'
             i = i + 1
         else
-            while i < n and tmplspec.is_digit_byte(str.byte_at_or(source, i, 0))
+            while i < n and ascii.is_digit(str.byte_at_or(source, i, 0))
                 i = i + 1
     var found = false
     while i < n and tmplspec.is_length_modifier(str.byte_at_or(source, i, 0))

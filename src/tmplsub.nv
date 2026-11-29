@@ -130,14 +130,6 @@ struct Field
     end: Int
     next: Int
 
-@tier(app)
-fn is_letter_byte(c: Int) -> Bool
-    c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_'
-
-@tier(app)
-fn is_ident_byte(c: Int) -> Bool
-    is_letter_byte(c) or c >= '0' and c <= '9'
-
 // Whether every byte of `mark` is at `i` in `source`. Past the end of
 // `source` the bytes read as zero, and no mark byte is ever zero, so a
 // short tail cannot match.
@@ -234,9 +226,9 @@ fn field_at(source: Str, i: Int, policy: TmplPolicy) -> Result<?Field, tmplerr.T
             if j >= n
                 return Err(TmplUnbalancedBrace(i))
             return Ok(Some(Field { start: i + 2, end: j, next: j + 1 }))
-        if policy.allow_bare and is_letter_byte(str.byte_at_or(source, i + 1, 0))
+        if policy.allow_bare and ascii.is_ident_start(str.byte_at_or(source, i + 1, 0))
             var j = i + 1
-            while j < n and is_ident_byte(str.byte_at_or(source, j, 0))
+            while j < n and ascii.is_ident(str.byte_at_or(source, j, 0))
                 j = j + 1
             return Ok(Some(Field { start: i + 1, end: j, next: j }))
         return Ok(None)
@@ -273,7 +265,7 @@ fn is_truncated(source: Str, i: Int, policy: TmplPolicy) -> Bool
     if str.byte_at_or(source, i + 1, 0) == '{'
         // cov: skip — a `$` before `{` is a field, and `parse` asks for one before it asks here.
         return false
-    not (policy.allow_bare and is_letter_byte(str.byte_at_or(source, i + 1, 0)))
+    not (policy.allow_bare and ascii.is_ident_start(str.byte_at_or(source, i + 1, 0)))
 
 @tier(app)
 fn is_name_piece(p: TmplPiece) -> Bool
@@ -524,11 +516,11 @@ fn is_valid_name(name: Str) -> Bool []
     let n = str.len(name)
     if n == 0
         return false
-    if not is_letter_byte(str.byte_at_or(name, 0, 0))
+    if not ascii.is_ident_start(str.byte_at_or(name, 0, 0))
         return false
     var i = 1
     while i < n
-        if not is_ident_byte(str.byte_at_or(name, i, 0))
+        if not ascii.is_ident(str.byte_at_or(name, i, 0))
             return false
         i = i + 1
     true

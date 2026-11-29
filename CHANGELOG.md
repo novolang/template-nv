@@ -5,6 +5,12 @@ All notable changes to template-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- The name and digit tests of the format-spec, printf, `${}`, Python and Rust-style parsers call `ascii.is_digit`, `ascii.is_ident_start` and `ascii.is_ident`: the private `is_digit_byte`, `is_ident_start`, `is_ident_byte`, `is_letter_byte` and `is_name_byte` are gone, 32 lines.  No signature of the package and no answer changed.  The image of the probe is 12 bytes smaller on `nrf52-qemu`.  The package needs novo-lang 0.26.3 or later, the release that carries the `ascii` calls.
+
 ## 0.1.0 — 2026-11-03
 
 ### Changed
