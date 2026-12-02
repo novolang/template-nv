@@ -5,6 +5,13 @@ All notable changes to template-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- `tmplspec.int_digits` and `tmplpy.hex_text` take their digits from `ascii.hex_digit`, and the digit scans of `tmplpy` and `tmplrust` are `ascii.is_digit`, in place of the private `digit_char` and two range tests, 16 lines removed, 4 added.  Every digit passed is below 16, so the text is the same.  No signature or answer changed.  The device probe is 10,620 B before and after.
+- The `novo` floor is `>= 0.26.10`.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed

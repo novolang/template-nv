@@ -75,7 +75,7 @@ fn all_digits(s: Str) -> Bool
     var i = 0
     while i < str.len(s)
         let c = str.byte_at_or(s, i, 0)
-        if c < '0' or c > '9'
+        if not ascii.is_digit(c)
             return false
         i = i + 1
     true

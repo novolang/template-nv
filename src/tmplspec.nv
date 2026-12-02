@@ -269,15 +269,6 @@ fn radix_of(k: TmplKind) -> Int []
         TmplKindBin      => 2
         _                => 0
 
-// The digit at a value, as a byte.
-@tier(app)
-fn digit_char(d: Int, upper: Bool) -> Int
-    if d < 10
-        return 48 + d
-    if upper
-        return 55 + d
-    87 + d
-
 // How many digits a non-negative integer takes in a radix.
 @tier(app)
 fn digit_bytes(v: Int, radix: Int) -> Int
@@ -296,7 +287,7 @@ fn int_digits(v: Int, radix: Int, upper: Bool) -> Str
     var i = n - 1
     var x = v
     while i >= 0
-        buf = bytes.set_u8(buf, i, digit_char(x % radix, upper))
+        buf = bytes.set_u8(buf, i, ascii.hex_digit(x % radix, upper))
         x = x / radix
         i = i - 1
     bytes.to_str(buf)

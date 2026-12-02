@@ -88,7 +88,7 @@ fn all_digits(s: Str) -> Bool
     var i = 0
     while i < str.len(s)
         let c = str.byte_at_or(s, i, 0)
-        if c < '0' or c > '9'
+        if not ascii.is_digit(c)
             return false
         i = i + 1
     true
@@ -184,10 +184,7 @@ fn hex_text(cp: Int, digits: Int) -> Str
     while div > 0
         let d = rest / div
         rest = rest - d * div
-        if d < 10
-            str.builder_append_char(sb, 48 + d)
-        else
-            str.builder_append_char(sb, 87 + d)
+        str.builder_append_char(sb, ascii.hex_digit(d, false))
         div = div / 16
     let out = str.builder_to_str(sb)
     str.builder_drop(sb)

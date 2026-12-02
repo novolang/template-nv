@@ -1,6 +1,6 @@
 [package]
 name        = "template-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "The small, safe string-template family that is not Jinja: ${name} and {{name}} substitution with the escaping policy as a value, and three format-spec dialects — C's printf, Python's str.format mini-language and Rust's format! — parsed into ONE typed spec and rendered by one renderer into a caller's buffer."
 license     = "Apache-2.0"
 
@@ -21,7 +21,7 @@ category    = "text"
 tags        = ["template", "format", "printf", "strfmt", "interpolation", "no-alloc", "embedded"]
 repository  = "https://github.com/novolang/template-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.26.3"
+novo        = ">= 0.26.10"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
